@@ -242,7 +242,7 @@ class KeyboardApiClient(private val context: Context) {
 
     companion object {
         private const val TAG = "KeyboardApiClient"
-        const val KEYBOARD_PACKAGE = "dev.patrickgold.florisboard"
+        const val KEYBOARD_PACKAGE = "com.cyletix.cyime"
         const val BIND_ACTION = "dev.patrickgold.florisboard.api.action.BIND"
         private const val BIND_TIMEOUT_MS = 5_000L
         private const val CALL_TIMEOUT_MS = 5_000L
@@ -256,3 +256,4 @@ class KeyboardApiClient(private val context: Context) {
         private const val SENTINEL_NULL = "\u0000__keyboard_api_null__"
     }
 }
+

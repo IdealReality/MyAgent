@@ -46,7 +46,6 @@ data class AgentDefinitionDraft(
     val localTools: List<LocalToolOption>? = null,
     val disabledLocalTools: Set<String>? = null,
     val mcpServers: Set<String>? = null,
-    val skills: Set<String>? = null,
 
     /**
      * D9 — raw text in the namespace field, or null when the expert has no private namespace.
@@ -65,7 +64,6 @@ data class AgentDefinitionDraft(
     val ownsLocalTools: Boolean get() = localTools != null
     val ownsDisabledTools: Boolean get() = disabledLocalTools != null
     val ownsMcpServers: Boolean get() = mcpServers != null
-    val ownsSkills: Boolean get() = skills != null
 
     /** True when the namespace field is on, regardless of whether the text is usable yet. */
     val namespaceOn: Boolean get() = namespaceInput != null
@@ -105,17 +103,6 @@ data class AgentDefinitionDraft(
         val current = mcpServers.orEmpty()
         val next = if (enabled) current + serverId else current - serverId
         return copy(mcpServers = next.toSortedSet())
-    }
-
-    fun ownSkills(): AgentDefinitionDraft =
-        if (skills != null) this else copy(skills = emptySet())
-
-    fun inheritSkills(): AgentDefinitionDraft = copy(skills = null)
-
-    fun toggleSkill(name: String, enabled: Boolean): AgentDefinitionDraft {
-        val current = skills.orEmpty()
-        val next = if (enabled) current + name else current - name
-        return copy(skills = next.toSortedSet())
     }
 
     // ---- D9 namespace --------------------------------------------------------------------
@@ -179,7 +166,6 @@ data class AgentDefinitionDraft(
         localTools = localTools?.let(LocalToolGroups::order),
         disabledLocalTools = disabledLocalTools,
         mcpServers = mcpServers,
-        skills = skills,
         slug = namespaceSlug(),
         tokenBudget = tokenBudget,
     )
@@ -192,8 +178,6 @@ data class AgentDefinitionDraft(
         disabledToolCount = disabledLocalTools?.size ?: 0,
         ownsMcpServers = ownsMcpServers,
         mcpServerCount = mcpServers?.size ?: 0,
-        ownsSkills = ownsSkills,
-        skillCount = skills?.size ?: 0,
         namespace = namespaceSlug(),
     )
 
@@ -209,7 +193,6 @@ data class AgentDefinitionDraft(
             localTools = definition.localTools,
             disabledLocalTools = definition.disabledLocalTools,
             mcpServers = definition.mcpServers,
-            skills = definition.skills,
             namespaceInput = definition.slug,
             tokenBudget = definition.tokenBudget,
         )
@@ -236,18 +219,16 @@ data class SurfaceSummary(
     val disabledToolCount: Int,
     val ownsMcpServers: Boolean,
     val mcpServerCount: Int,
-    val ownsSkills: Boolean,
-    val skillCount: Int,
     /** The normalised namespace, or null when the expert has none. */
     val namespace: String?,
 ) {
     /** True when the expert overrides any part of its parent's surface. */
     val hasOwnSurface: Boolean
-        get() = ownLocalTools || ownsDisabledTools || ownsMcpServers || ownsSkills || namespace != null
+        get() = ownLocalTools || ownsDisabledTools || ownsMcpServers || namespace != null
 
     /** Convenience for the card: how many surface groups are overridden. */
     val ownGroupCount: Int
-        get() = listOf(ownLocalTools, ownsDisabledTools, ownsMcpServers, ownsSkills).count { it } +
+        get() = listOf(ownLocalTools, ownsDisabledTools, ownsMcpServers).count { it } +
             (if (namespace != null) 1 else 0)
 }
 
@@ -259,8 +240,6 @@ fun AgentDefinition.surfaceSummary(): SurfaceSummary = SurfaceSummary(
     disabledToolCount = disabledLocalTools?.size ?: 0,
     ownsMcpServers = mcpServers != null,
     mcpServerCount = mcpServers?.size ?: 0,
-    ownsSkills = skills != null,
-    skillCount = skills?.size ?: 0,
     namespace = AgentNamespace.normalizeSlug(slug),
 )
 
@@ -343,7 +322,18 @@ object LocalToolGroups {
         LocalToolOption.KeyboardControl,
         LocalToolOption.ModelControl,
         LocalToolOption.AssistantConfig,
+        LocalToolOption.VectorIndex,
     )
+
+    /**
+     * 没有任何显式设置时也默认启用的组。
+     *
+     * 目前只有 [LocalToolOption.VectorIndex]：它此前由全局 `embeddingEnabled` 直接 addAll 进
+     * 工具面，所有既有助手都在用。改成普通分组后，若要求用户逐个助手手动打开，升级就等于
+     * 把功能关掉。所以它默认启用，页面的组开关由全局「向量索引模型」开关决定；单个工具仍可
+     * 用 `disabledLocalTools` 关掉。
+     */
+    val defaultOn: Set<LocalToolOption> = setOf(LocalToolOption.VectorIndex)
 
     private val index: Map<LocalToolOption, Int> =
         all.withIndex().associate { (position, option) -> option to position }
@@ -354,4 +344,13 @@ object LocalToolGroups {
      */
     fun order(options: Collection<LocalToolOption>): List<LocalToolOption> =
         options.distinct().sortedBy { index[it] ?: Int.MAX_VALUE }
+
+    /**
+     * 工具面实际使用的组列表：[options] 加上 [defaultOn]（去重、按 [all] 排序）。
+     *
+     * 存储里不需要写入默认组——这样一份旧备份/旧助手 JSON 在升级后仍然拿到向量工具，
+     * 而用户不需要做任何迁移动作。
+     */
+    fun effective(options: Collection<LocalToolOption>): List<LocalToolOption> =
+        order(options + defaultOn)
 }

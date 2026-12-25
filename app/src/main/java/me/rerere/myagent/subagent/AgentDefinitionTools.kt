@@ -91,9 +91,6 @@ internal fun encodeDefinition(definition: AgentDefinition): JsonObject = buildJs
     definition.mcpServers?.let { servers ->
         put("mcp_servers", buildJsonArray { servers.sorted().forEach { add(it) } })
     }
-    definition.skills?.let { skills ->
-        put("skills", buildJsonArray { skills.sorted().forEach { add(it) } })
-    }
 }
 
 fun subagentCreateTool(
@@ -138,7 +135,6 @@ fun subagentCreateTool(
                 put("local_tools", surfaceArraySchema(LOCAL_TOOLS_DESCRIPTION))
                 put("disabled_local_tools", surfaceArraySchema(DISABLED_LOCAL_TOOLS_DESCRIPTION))
                 put("mcp_servers", surfaceArraySchema(MCP_SERVERS_DESCRIPTION))
-                put("skills", surfaceArraySchema(SKILLS_DESCRIPTION))
             },
             required = listOf("name"),
         )
@@ -208,13 +204,6 @@ fun subagentCreateTool(
                 return@Tool errEnv("invalid_mcp_servers", it.message ?: "invalid mcp_servers")
             }
         }
-        val skills = when (val update = params.fieldUpdate("skills")) {
-            is FieldUpdate.Unchanged, is FieldUpdate.Inherit -> null
-            is FieldUpdate.Own -> parseStringSet(update.value, "skills").getOrElse {
-                return@Tool errEnv("invalid_skills", it.message ?: "invalid skills")
-            }
-        }
-
         val existing = repository.refresh()
         findNameClash(existing, name, exceptId = null)?.let { clash ->
             return@Tool errEnv(
@@ -247,7 +236,6 @@ fun subagentCreateTool(
                 localTools = localTools,
                 disabledLocalTools = disabledLocalTools,
                 mcpServers = mcpServers,
-                skills = skills,
                 id = id,
             )
         }.getOrElse { error ->
@@ -302,7 +290,6 @@ fun subagentUpdateTool(
                 put("local_tools", surfaceArraySchema(LOCAL_TOOLS_UPDATE_DESCRIPTION))
                 put("disabled_local_tools", surfaceArraySchema(DISABLED_LOCAL_TOOLS_UPDATE_DESCRIPTION))
                 put("mcp_servers", surfaceArraySchema(MCP_SERVERS_UPDATE_DESCRIPTION))
-                put("skills", surfaceArraySchema(SKILLS_UPDATE_DESCRIPTION))
             },
             required = listOf("id"),
         )
@@ -457,29 +444,12 @@ fun subagentUpdateTool(
                 }
             }
         }
-        when (val update = params.fieldUpdate("skills")) {
-            is FieldUpdate.Unchanged -> {}
-            is FieldUpdate.Inherit -> if (existing.skills != null) {
-                row = row.copy(skills = null)
-                changed += "skills"
-            }
-            is FieldUpdate.Own -> {
-                val parsed = parseStringSet(update.value, "skills").getOrElse {
-                    return@Tool errEnv("invalid_skills", it.message ?: "invalid skills")
-                }
-                if (parsed != existing.skills) {
-                    row = row.copy(skills = parsed)
-                    changed += "skills"
-                }
-            }
-        }
-
         if (changed.isEmpty()) {
             return@Tool errEnv(
                 "no_change",
                 "no field would change; pass at least one of name / description / system_prompt / " +
                     "model_id / enabled / slug / token_budget / local_tools / disabled_local_tools / " +
-                    "mcp_servers / skills",
+                    "mcp_servers",
             )
         }
 
@@ -660,13 +630,13 @@ private suspend fun openWriteAudit(
 
 // ---- expert tool-surface fields (P2-36) ------------------------------------------------
 //
-// subagent_create / subagent_update now accept the four surface fields the store has always
-// carried — AgentDefinition.localTools / disabledLocalTools / mcpServers / skills — which the
+// subagent_create / subagent_update now accept the three surface fields the store has always
+// carried — AgentDefinition.localTools / disabledLocalTools / mcpServers — which the
 // parent-facing schema used to omit. Without them the parent could not configure a child's tool
 // surface or MCP servers at all: every expert silently inherited the parent's, which is exactly
 // the gap the expert library promised to close.
 //
-// All four share one tri-state convention, matching AgentDefinition's "null = inherit":
+// All three share one tri-state convention, matching AgentDefinition's "null = inherit":
 //   - key absent       -> leave the field alone (update) / inherit the parent (create),
 //   - key is JSON null -> inherit the parent (the only way back from an owned-empty surface),
 //   - key is an array  -> the expert's OWN collection ([] = own-empty, and null != []).
@@ -685,10 +655,6 @@ private const val MCP_SERVERS_DESCRIPTION =
     "MCP servers for this expert, each a server id (Uuid) or a server name. Omit or pass null to " +
         "inherit the parent's; an empty array owns an empty set."
 
-private const val SKILLS_DESCRIPTION =
-    "Enabled skill names for this expert. Omit or pass null to inherit the parent's; an empty " +
-        "array owns an empty set."
-
 private const val LOCAL_TOOLS_UPDATE_DESCRIPTION =
     LOCAL_TOOLS_DESCRIPTION + " Pass null to go back to inheriting the parent's list."
 
@@ -697,9 +663,6 @@ private const val DISABLED_LOCAL_TOOLS_UPDATE_DESCRIPTION =
 
 private const val MCP_SERVERS_UPDATE_DESCRIPTION =
     MCP_SERVERS_DESCRIPTION + " Pass null to inherit the parent's."
-
-private const val SKILLS_UPDATE_DESCRIPTION =
-    SKILLS_DESCRIPTION + " Pass null to inherit the parent's."
 
 /** The schema every surface field shares: an array of strings, plus its description. */
 private fun surfaceArraySchema(description: String): kotlinx.serialization.json.JsonObject = buildJsonObject {

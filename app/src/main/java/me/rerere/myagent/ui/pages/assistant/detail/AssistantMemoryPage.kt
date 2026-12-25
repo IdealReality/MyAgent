@@ -1,6 +1,7 @@
 package me.rerere.myagent.ui.pages.assistant.detail
 
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -8,6 +9,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
@@ -30,6 +32,7 @@ import androidx.compose.material3.TextField
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -52,9 +55,14 @@ import me.rerere.myagent.data.memory.AssistantMemoryEngine
 import me.rerere.myagent.data.memory.EpisodeSegment
 import me.rerere.myagent.data.memory.MemoryPrompts
 import me.rerere.myagent.data.memory.MemorySnapshot
+import me.rerere.myagent.data.memory.NoteStatus
+import me.rerere.myagent.data.memory.SkillNote
+import me.rerere.myagent.data.memory.SkillNoteRules
+import me.rerere.myagent.data.memory.SkillNoteStore
 import me.rerere.myagent.data.memory.TaskBoundary
 import me.rerere.myagent.ui.components.ai.ModelSelector
 import me.rerere.myagent.ui.components.nav.BackButton
+import me.rerere.myagent.data.files.SkillManager
 import me.rerere.myagent.ui.components.ui.CardGroup
 import me.rerere.myagent.ui.theme.CustomColors
 import org.koin.androidx.compose.koinViewModel
@@ -97,7 +105,7 @@ fun AssistantMemoryPage(id: String) {
 
     // 数据（keyed 刷新：切助手/切 scope/手动 reload token 变化时重算）
     var reloadKey by remember(assistant.id, assistant.useGlobalMemory, assistant.useSharedMemory, scopeId) {
-        mutableStateOf(0)
+        mutableIntStateOf(0)
     }
     var stats by remember(scopeId, reloadKey) { mutableStateOf(store.stats(scopeId)) }
     var episodes by remember(scopeId, reloadKey) { mutableStateOf(store.readAllEpisodes(scopeId)) }
@@ -111,11 +119,20 @@ fun AssistantMemoryPage(id: String) {
         )
     }
     var snapshots by remember(scopeId, reloadKey) { mutableStateOf(MemorySnapshot.list(store, scopeId)) }
+    // 行为流：私有 + 共用合并展示（每行自带 scope 标签），不走 activeScope 过滤。
+    var behaviors by remember(assistant.id, reloadKey) {
+        mutableStateOf(engine.readBehaviors(assistant, 200))
+    }
     var l1Text by remember(scopeId, reloadKey) {
         mutableStateOf(store.readL1(scopeId).ifBlank { MemoryPrompts.defaultL1Skeleton() })
     }
 
-    var tab by remember { mutableStateOf(0) }
+    // 技能笔记：与记忆同 scope，切 scope / reload 时重读。
+    val notesStore = SkillNoteStore(store)
+    var notes by remember(scopeId, reloadKey) { mutableStateOf(notesStore.list(scopeId)) }
+    val skillManager = koinInject<SkillManager>()
+
+    var tab by remember { mutableIntStateOf(0) }
 
     Scaffold(
         topBar = {
@@ -148,12 +165,12 @@ fun AssistantMemoryPage(id: String) {
                     FilterChip(
                         selected = scopeId == privateId,
                         onClick = { activeScope = privateId },
-                        label = { Text("本助手记忆") },
+                        label = { Text(stringResource(R.string.assistant_memory_page_scope_private)) },
                     )
                     FilterChip(
                         selected = scopeId == me.rerere.myagent.data.memory.AssistantMemoryStore.GLOBAL_SCOPE_ID,
                         onClick = { activeScope = me.rerere.myagent.data.memory.AssistantMemoryStore.GLOBAL_SCOPE_ID },
-                        label = { Text("共用记忆") },
+                        label = { Text(stringResource(R.string.assistant_memory_page_scope_shared)) },
                     )
                 }
                 if (scopeId == me.rerere.myagent.data.memory.AssistantMemoryStore.GLOBAL_SCOPE_ID) {
@@ -166,10 +183,11 @@ fun AssistantMemoryPage(id: String) {
                 }
             }
 
-            // 五区 Tab（FilterChip 横排）
+            // 六区 Tab（FilterChip 横排；6 个在窄屏会溢出，所以整排可横向滚动）
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
                     .padding(vertical = 8.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
@@ -178,6 +196,8 @@ fun AssistantMemoryPage(id: String) {
                     stringResource(R.string.memory_tab_episodes),
                     stringResource(R.string.memory_tab_docs),
                     stringResource(R.string.memory_tab_snapshots),
+                    stringResource(R.string.memory_tab_behaviors),
+                    "笔记",
                     stringResource(R.string.memory_tab_settings),
                 )
                 tabLabels.forEachIndexed { i, label ->
@@ -226,8 +246,95 @@ fun AssistantMemoryPage(id: String) {
                         }
                     },
                 )
+                4 -> MemoryBehaviorsTab(
+                    behaviors = behaviors,
+                    onDelete = { hit ->
+                        scope.launch(Dispatchers.IO) {
+                            engine.behaviorStore.delete(hit.scope, hit.event.id)
+                            behaviors = engine.readBehaviors(assistant, 200)
+                        }
+                    },
+                    onClear = {
+                        scope.launch(Dispatchers.IO) {
+                            engine.scopesOf(assistant).read.forEach { engine.behaviorStore.clear(it) }
+                            behaviors = engine.readBehaviors(assistant, 200)
+                        }
+                    },
+                )
             }
-            if (tab == 4) {
+            if (tab == 5) {
+                MemoryNotesTab(
+                    notes = notes,
+                    onSave = { note ->
+                        scope.launch(Dispatchers.IO) {
+                            runCatching {
+                                if (notesStore.exists(scopeId, note.id)) {
+                                    notesStore.write(scopeId, note, upsert = true)
+                                } else {
+                                    notesStore.create(scopeId, note)
+                                }
+                            }
+                            notes = notesStore.list(scopeId)
+                            stats = store.stats(scopeId)
+                        }
+                    },
+                    onFeedback = { note, worked ->
+                        scope.launch(Dispatchers.IO) {
+                            val updated = SkillNoteRules.applyFeedback(note, worked, System.currentTimeMillis(), "手动验证")
+                            runCatching { notesStore.write(scopeId, updated, upsert = true) }
+                            notes = notesStore.list(scopeId)
+                        }
+                    },
+                    onDeprecate = { note ->
+                        scope.launch(Dispatchers.IO) {
+                            runCatching {
+                                notesStore.write(
+                                    scopeId,
+                                    note.copy(
+                                        status = NoteStatus.DEPRECATED,
+                                        confidence = minOf(note.confidence, 10),
+                                        updatedAt = System.currentTimeMillis(),
+                                    ),
+                                    upsert = true,
+                                )
+                            }
+                            notes = notesStore.list(scopeId)
+                        }
+                    },
+                    onPromote = { note ->
+                        scope.launch(Dispatchers.IO) {
+                            val skillName = note.id.lowercase()
+                            runCatching {
+                                skillManager.saveSkill(
+                                    skillName,
+                                    SkillNoteRules.toSkillMarkdown(note, skillName),
+                                ) ?: error("saveSkill returned null")
+                            }.onSuccess {
+                                notesStore.write(
+                                    scopeId,
+                                    note.copy(
+                                        promotedSkill = skillName,
+                                        status = NoteStatus.VERIFIED,
+                                        confidence = maxOf(note.confidence, 85),
+                                        updatedAt = System.currentTimeMillis(),
+                                        verifiedAt = System.currentTimeMillis(),
+                                    ),
+                                    upsert = true,
+                                )
+                            }
+                            notes = notesStore.list(scopeId)
+                        }
+                    },
+                    onDelete = { note ->
+                        scope.launch(Dispatchers.IO) {
+                            notesStore.delete(scopeId, note.id)
+                            notes = notesStore.list(scopeId)
+                            stats = store.stats(scopeId)
+                        }
+                    },
+                )
+            }
+            if (tab == 6) {
                 MemorySettingsSection(
                     assistant = assistant,
                     providers = providers,
@@ -255,10 +362,10 @@ private fun MemoryOverviewTab(
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         CardGroup {
-            item(headlineContent = { Text("L1 常驻摘要") }, supportingContent = { Text("${stats.l1Chars} 字 · 唯一自动注入的记忆正文") })
-            item(headlineContent = { Text("L2 原话流") }, supportingContent = { Text("${stats.episodeCount} 段（${stats.unlearnedCount} 段待整理）") })
-            item(headlineContent = { Text("L3 知识库") }, supportingContent = { Text("${stats.docsCount} 篇文档") })
-            item(headlineContent = { Text("L4 会话目录") }, supportingContent = { Text("${stats.sessionCount} 个会话") })
+            item(headlineContent = { Text(stringResource(R.string.assistant_memory_page_stat_summary)) }, supportingContent = { Text(stringResource(R.string.assistant_memory_page_stat_summary_desc, stats.l1Chars)) })
+            item(headlineContent = { Text(stringResource(R.string.assistant_memory_page_stat_episodes)) }, supportingContent = { Text(stringResource(R.string.assistant_memory_page_stat_episodes_desc, stats.episodeCount, stats.unlearnedCount)) })
+            item(headlineContent = { Text(stringResource(R.string.assistant_memory_page_stat_docs)) }, supportingContent = { Text(stringResource(R.string.assistant_memory_page_stat_docs_desc, stats.docsCount)) })
+            item(headlineContent = { Text(stringResource(R.string.assistant_memory_page_stat_sessions)) }, supportingContent = { Text(stringResource(R.string.assistant_memory_page_stat_sessions_desc, stats.sessionCount)) })
         }
         Card(
             modifier = Modifier.fillMaxWidth(),
@@ -270,11 +377,11 @@ private fun MemoryOverviewTab(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text("L1 摘要正文", style = MaterialTheme.typography.titleSmall)
+                    Text(stringResource(R.string.assistant_memory_page_summary_body), style = MaterialTheme.typography.titleSmall)
                     TextButton(onClick = {
                         draft = l1Text
                         editing = true
-                    }) { Text("编辑") }
+                    }) { Text(stringResource(R.string.edit)) }
                 }
                 Text(
                     text = l1Text,
@@ -289,7 +396,7 @@ private fun MemoryOverviewTab(
     if (editing) {
         AlertDialog(
             onDismissRequest = { editing = false },
-            title = { Text("编辑 L1 摘要") },
+            title = { Text(stringResource(R.string.assistant_memory_page_edit_summary)) },
             text = {
                 TextField(
                     value = draft,
@@ -372,7 +479,7 @@ private fun MemoryDocsTab(
     onDelete: (String) -> Unit,
 ) {
     if (docs.isEmpty()) {
-        EmptyHint(text = "暂无 L3 文档；模型可用 memory_write 写入")
+        EmptyHint(text = "暂无知识文档；模型可用 memory_write 写入")
         return
     }
     LazyColumn(
@@ -410,7 +517,7 @@ private fun MemorySnapshotsTab(
     onRestore: (MemorySnapshot.SnapshotInfo) -> Unit,
 ) {
     if (snapshots.isEmpty()) {
-        EmptyHint(text = "暂无快照；autolearn 重写 L1 前自动创建")
+        EmptyHint(text = "暂无快照；归纳摘要前自动创建")
         return
     }
     LazyColumn(
@@ -433,7 +540,7 @@ private fun MemorySnapshotsTab(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
-                    TextButton(onClick = { onRestore(s) }) { Text("恢复") }
+                    TextButton(onClick = { onRestore(s) }) { Text(stringResource(R.string.assistant_memory_page_restore)) }
                 }
             }
         }
@@ -478,9 +585,9 @@ private fun MemorySettingsSection(
                 },
             )
             item(
-                headlineContent = { Text("共用记忆") },
+                headlineContent = { Text(stringResource(R.string.assistant_memory_page_scope_shared)) },
                 supportingContent = {
-                    Text("在私有记忆之外，同时读取所有助手共享的记忆（检索与 L1 摘要都合并）。共用层只在显式写入时改动。")
+                    Text(stringResource(R.string.assistant_memory_page_shared_desc))
                 },
                 trailingContent = {
                     Switch(
@@ -573,6 +680,105 @@ private fun MemorySettingsSection(
 }
 
 @Composable
+private fun MemoryBehaviorsTab(
+    behaviors: List<me.rerere.myagent.data.behavior.BehaviorHit>,
+    onDelete: (me.rerere.myagent.data.behavior.BehaviorHit) -> Unit,
+    onClear: () -> Unit,
+) {
+    var confirmClear by remember { mutableStateOf(false) }
+
+    if (behaviors.isEmpty()) {
+        EmptyHint(stringResource(R.string.memory_behavior_empty))
+    } else {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = stringResource(R.string.memory_behavior_count, behaviors.size),
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.weight(1f),
+            )
+            TextButton(onClick = { confirmClear = true }) {
+                Text(stringResource(R.string.memory_behavior_clear))
+            }
+        }
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            items(
+                items = behaviors,
+                key = { "${it.scope}:${it.event.id}" },
+            ) { hit ->
+                val shared = hit.scope == me.rerere.myagent.data.memory.AssistantMemoryStore.GLOBAL_SCOPE_ID
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = me.rerere.myagent.data.behavior.BehaviorPrompt.line(hit.event),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (hit.event.ok) {
+                                MaterialTheme.colorScheme.onSurface
+                            } else {
+                                MaterialTheme.colorScheme.error
+                            },
+                        )
+                        if (hit.event.detail.isNotBlank()) {
+                            Text(
+                                text = hit.event.detail,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        if (shared) {
+                            Text(
+                                text = "shared",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                    }
+                    IconButton(onClick = { onDelete(hit) }) {
+                        Icon(
+                            imageVector = HugeIcons.Delete01,
+                            contentDescription = stringResource(R.string.memory_behavior_delete),
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    if (confirmClear) {
+        AlertDialog(
+            onDismissRequest = { confirmClear = false },
+            title = { Text(stringResource(R.string.memory_behavior_clear)) },
+            text = { Text(stringResource(R.string.memory_behavior_clear_confirm)) },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        confirmClear = false
+                        onClear()
+                    }
+                ) { Text(stringResource(R.string.memory_behavior_clear)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmClear = false }) {
+                    Text(stringResource(R.string.cancel))
+                }
+            },
+        )
+    }
+}
+
+@Composable
 private fun NumberEditDialog(
     title: String,
     initial: Int,
@@ -620,3 +826,181 @@ private fun EmptyHint(text: String) {
 
 private fun fmtTime(ts: Long): String =
     SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(Date(ts))
+
+/**
+ * 技能笔记 Tab：模型自己写的「怎么做」。
+ *
+ * 与知识库（L3 文档）的区别在按钮上：这里是生命周期操作（验证/废弃/升级），
+ * 因为它本来就会随时间变旧，需要人来按最后一下。
+ */
+@Composable
+private fun MemoryNotesTab(
+    notes: List<SkillNote>,
+    onSave: (SkillNote) -> Unit,
+    onFeedback: (SkillNote, Boolean) -> Unit,
+    onDeprecate: (SkillNote) -> Unit,
+    onPromote: (SkillNote) -> Unit,
+    onDelete: (SkillNote) -> Unit,
+) {
+    var editing by remember { mutableStateOf<SkillNote?>(null) }
+    var creating by remember { mutableStateOf(false) }
+
+    Column(Modifier.fillMaxSize()) {
+        Row(
+            Modifier.fillMaxWidth().padding(vertical = 8.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                "技能笔记（${notes.size}）：置信度靠使用反馈与时间衰减自己走",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.weight(1f),
+            )
+            TextButton(onClick = { creating = true }) { Text(stringResource(R.string.assistant_memory_page_new)) }
+        }
+        if (notes.isEmpty()) {
+            EmptyHint(text = "暂无笔记；模型用 skill_note(action=\"write\") 写，或在这里手动新建")
+        } else {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                contentPadding = PaddingValues(bottom = 24.dp),
+            ) {
+                items(notes, key = { it.id }) { note ->
+                    Card(
+                        modifier = Modifier.fillMaxWidth().clickable { editing = note },
+                        colors = CustomColors.cardColorsOnSurfaceContainer,
+                    ) {
+                        Column(Modifier.padding(12.dp)) {
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(note.title, style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
+                                Text(
+                                    statusLabel(note.status),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = statusColor(note.status),
+                                )
+                            }
+                            Text(
+                                "conf ${note.confidence} · 用过 ${note.uses} 次（成功 ${note.wins}）· ${note.id}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            if (note.trigger.isNotBlank()) {
+                                Text(
+                                    "何时用：${note.trigger}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
+                                TextButton(onClick = { onFeedback(note, true) }) { Text(stringResource(R.string.assistant_memory_page_note_verify)) }
+                                TextButton(onClick = { onFeedback(note, false) }) { Text(stringResource(R.string.assistant_memory_page_note_fail)) }
+                                TextButton(onClick = { onPromote(note) }) { Text(stringResource(R.string.assistant_memory_page_note_promote)) }
+                                TextButton(onClick = { onDeprecate(note) }) { Text(stringResource(R.string.assistant_memory_page_note_deprecate)) }
+                                TextButton(onClick = { onDelete(note) }) { Text(stringResource(R.string.delete)) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (creating) {
+        NoteEditDialog(
+            initial = null,
+            onDismiss = { creating = false },
+            onConfirm = { created ->
+                creating = false
+                onSave(created)
+            },
+        )
+    }
+    editing?.let { note ->
+        NoteEditDialog(
+            initial = note,
+            onDismiss = { editing = null },
+            onConfirm = { updated ->
+                editing = null
+                onSave(updated)
+            },
+        )
+    }
+}
+
+@Composable
+private fun NoteEditDialog(
+    initial: SkillNote?,
+    onDismiss: () -> Unit,
+    onConfirm: (SkillNote) -> Unit,
+) {
+    var title by remember(initial) { mutableStateOf(initial?.title.orEmpty()) }
+    var trigger by remember(initial) { mutableStateOf(initial?.trigger.orEmpty()) }
+    var body by remember(initial) { mutableStateOf(initial?.body.orEmpty()) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(if (initial == null) "新建技能笔记" else "编辑技能笔记") },
+        text = {
+            Column(
+                Modifier.fillMaxWidth().heightIn(max = 420.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                TextField(
+                    value = title,
+                    onValueChange = { title = it },
+                    label = { Text(stringResource(R.string.assistant_memory_page_note_title_label)) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                TextField(
+                    value = trigger,
+                    onValueChange = { trigger = it },
+                    label = { Text(stringResource(R.string.assistant_memory_page_note_when_label)) },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                TextField(
+                    value = body,
+                    onValueChange = { body = it },
+                    label = { Text(stringResource(R.string.assistant_memory_page_note_steps_label)) },
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 160.dp),
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = title.isNotBlank() && trigger.isNotBlank() && body.isNotBlank(),
+                onClick = {
+                    val now = System.currentTimeMillis()
+                    val next = if (initial == null) {
+                        SkillNoteRules.newNote(title, trigger, body, now)
+                    } else {
+                        initial.copy(title = title.trim(), trigger = trigger.trim(), body = body.trim(), updatedAt = now)
+                    }
+                    onConfirm(next)
+                },
+            ) { Text(stringResource(R.string.assistant_memory_page_save)) }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) } },
+    )
+}
+
+private fun statusLabel(status: NoteStatus): String = when (status) {
+    NoteStatus.DRAFT -> "草稿"
+    NoteStatus.ACTIVE -> "可用"
+    NoteStatus.VERIFIED -> "已验证"
+    NoteStatus.DEPRECATED -> "已废弃"
+}
+
+@Composable
+private fun statusColor(status: NoteStatus) = when (status) {
+    NoteStatus.DRAFT -> MaterialTheme.colorScheme.onSurfaceVariant
+    NoteStatus.ACTIVE -> MaterialTheme.colorScheme.primary
+    NoteStatus.VERIFIED -> MaterialTheme.colorScheme.tertiary
+    NoteStatus.DEPRECATED -> MaterialTheme.colorScheme.error
+}

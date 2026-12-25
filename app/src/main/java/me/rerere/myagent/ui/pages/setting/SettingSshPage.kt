@@ -78,7 +78,6 @@ import org.koin.androidx.compose.koinViewModel
 @Composable
 fun SettingSshPage(vm: SettingSshViewModel = koinViewModel()) {
     val hosts by vm.hosts.collectAsStateWithLifecycle()
-    val knownHosts by vm.knownHosts.collectAsStateWithLifecycle()
     val testingName by vm.testingName.collectAsStateWithLifecycle()
     val testResult by vm.testResult.collectAsStateWithLifecycle()
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
@@ -88,11 +87,9 @@ fun SettingSshPage(vm: SettingSshViewModel = koinViewModel()) {
 
     var editorDraft by remember { mutableStateOf<SshHostDraft?>(null) }
     var pendingDelete by remember { mutableStateOf<SshHostEntity?>(null) }
-    var pendingForget by remember { mutableStateOf<KnownHostEntry?>(null) }
 
     val savedMessage = stringResource(R.string.setting_ssh_page_saved)
     val deletedMessage = stringResource(R.string.setting_ssh_page_deleted)
-    val forgottenMessage = stringResource(R.string.setting_ssh_page_key_forgotten)
 
     LaunchedEffect(Unit) { vm.refresh() }
 
@@ -222,47 +219,6 @@ fun SettingSshPage(vm: SettingSshViewModel = koinViewModel()) {
                 }
             }
 
-            item {
-                CardGroup(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 8.dp),
-                    title = { Text(stringResource(R.string.setting_ssh_page_known_hosts)) },
-                ) {
-                    if (knownHosts.isEmpty()) {
-                        item(
-                            headlineContent = { Text(stringResource(R.string.setting_ssh_page_known_hosts_empty)) },
-                            supportingContent = { Text(stringResource(R.string.setting_ssh_page_known_hosts_empty_hint)) },
-                        )
-                    }
-                    knownHosts.forEach { entry ->
-                        item(
-                            headlineContent = { Text(entry.pattern) },
-                            supportingContent = { Text(entry.keyType) },
-                            trailingContent = {
-                                if (!entry.isHashed) {
-                                    IconButton(onClick = { pendingForget = entry }) {
-                                        Icon(
-                                            imageVector = HugeIcons.Delete01,
-                                            contentDescription = stringResource(R.string.setting_ssh_page_forget_key),
-                                            tint = MaterialTheme.colorScheme.error,
-                                        )
-                                    }
-                                }
-                            },
-                        )
-                    }
-                    item(
-                        headlineContent = {
-                            Text(
-                                text = stringResource(R.string.setting_ssh_page_secrets_note),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        },
-                    )
-                }
-            }
         }
     }
 
@@ -301,27 +257,6 @@ fun SettingSshPage(vm: SettingSshViewModel = koinViewModel()) {
         )
     }
 
-    pendingForget?.let { entry ->
-        AlertDialog(
-            onDismissRequest = { pendingForget = null },
-            title = { Text(stringResource(R.string.setting_ssh_page_forget_key_confirm_title)) },
-            text = { Text(stringResource(R.string.setting_ssh_page_forget_key_confirm_message, entry.pattern)) },
-            confirmButton = {
-                TextButton(onClick = {
-                    vm.forgetKey(entry)
-                    pendingForget = null
-                    scope.launch { toaster.show(forgottenMessage, type = ToastType.Success) }
-                }) {
-                    Text(stringResource(R.string.setting_ssh_page_forget_key))
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { pendingForget = null }) {
-                    Text(stringResource(R.string.setting_ssh_page_cancel))
-                }
-            },
-        )
-    }
 }
 
 private fun SshHostEntity.toDraft(): SshHostDraft {

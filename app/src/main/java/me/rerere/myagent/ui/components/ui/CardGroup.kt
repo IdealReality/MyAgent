@@ -1,18 +1,28 @@
 package me.rerere.myagent.ui.components.ui
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Icon
 import androidx.compose.material3.LargeFlexibleTopAppBar
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemColors
@@ -26,11 +36,20 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.util.fastForEachIndexed
+import me.rerere.hugeicons.HugeIcons
+import me.rerere.hugeicons.stroke.ArrowDown01
+import me.rerere.myagent.R
 import me.rerere.myagent.ui.theme.CustomColors
 
 private val CardGroupCorner = 20.dp
@@ -143,10 +162,20 @@ private fun CardGroupListItem(
     )
 }
 
+/**
+ * 一组圆角卡片行。
+ *
+ * 传 [collapsible] 时标题变成可点击的折叠开关（右侧一个随状态旋转的箭头），
+ * 行内容用 [collapsed] 控制显隐；不传则行为完全不变，其余页面零改动。
+ * 折叠状态由调用方持有（设置页存在 rememberSaveable 里），组件本身无状态。
+ */
 @Composable
 fun CardGroup(
     modifier: Modifier = Modifier,
     title: (@Composable () -> Unit)? = null,
+    collapsible: Boolean = false,
+    collapsed: Boolean = false,
+    onToggleCollapsed: (() -> Unit)? = null,
     content: CardGroupScope.() -> Unit,
 ) {
     // Cache the scope across recompositions instead of allocating a fresh CardGroupScopeImpl
@@ -163,17 +192,66 @@ fun CardGroup(
         if (title != null) {
             CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.primary) {
                 ProvideTextStyle(MaterialTheme.typography.titleSmallEmphasized) {
-                    Box(modifier = Modifier.padding(start = 4.dp, top = 8.dp, bottom = 8.dp)) {
-                        title()
+                    if (collapsible) {
+                        val chevronRotation by animateFloatAsState(
+                            targetValue = if (collapsed) -90f else 0f,
+                            animationSpec = MaterialTheme.motionScheme.fastSpatialSpec(),
+                            label = "cardGroupChevron",
+                        )
+                        val expandLabel = stringResource(R.string.card_group_expand_section)
+                        val collapseLabel = stringResource(R.string.card_group_collapse_section)
+                        val sectionState = stringResource(
+                            if (collapsed) R.string.card_group_section_collapsed
+                            else R.string.card_group_section_expanded
+                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .defaultMinSize(minHeight = 48.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable(
+                                    role = Role.Button,
+                                    onClickLabel = if (collapsed) expandLabel else collapseLabel,
+                                    onClick = { onToggleCollapsed?.invoke() },
+                                )
+                                .semantics {
+                                    stateDescription = sectionState
+                                }
+                                .padding(start = 4.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Box(modifier = Modifier.weight(1f)) {
+                                title()
+                            }
+                            Icon(
+                                imageVector = HugeIcons.ArrowDown01,
+                                contentDescription = null,
+                                modifier = Modifier
+                                    .size(18.dp)
+                                    .rotate(chevronRotation),
+                            )
+                        }
+                    } else {
+                        Box(modifier = Modifier.padding(start = 4.dp, top = 8.dp, bottom = 8.dp)) {
+                            title()
+                        }
                     }
                 }
             }
         }
-        val count = scope.items.size
-        scope.items.fastForEachIndexed { index, item ->
-            CardGroupListItem(item = item, count = count, index = index)
-            if (index != count - 1) {
-                Spacer(modifier = Modifier.height(CardGroupItemSpacing))
+        AnimatedVisibility(
+            visible = !collapsed,
+            enter = expandVertically(animationSpec = MaterialTheme.motionScheme.fastSpatialSpec()) + fadeIn(),
+            exit = shrinkVertically(animationSpec = MaterialTheme.motionScheme.fastSpatialSpec()) + fadeOut(),
+        ) {
+            Column {
+                val count = scope.items.size
+                scope.items.fastForEachIndexed { index, item ->
+                    CardGroupListItem(item = item, count = count, index = index)
+                    if (index != count - 1) {
+                        Spacer(modifier = Modifier.height(CardGroupItemSpacing))
+                    }
+                }
             }
         }
     }

@@ -131,6 +131,8 @@ data class IndexDoc(
     val text: String,
     val path: String,
     val scope: String = "",
+    /** 真实 scope 目录名（`a-<uuid>` / `__global__`）；向量同步按它分集合。 */
+    val scopeId: String = "",
 )
 
 /** 检索命中。text = 命中块完整正文（P6：对齐 omp，工具层再按预算裁剪展示）。 */
@@ -147,7 +149,9 @@ data class MemoryHit(
 )
 
 /** BM25 索引（进程内，构建后只读）。 */
-class MemoryIndex(docs: List<IndexDoc>) {
+class MemoryIndex(docsIn: List<IndexDoc>) {
+    /** 构建索引用的原文档。向量同步按它推进（与 BM25 的语料同源，不会两边漂）。 */
+    val docs: List<IndexDoc> = docsIn
     companion object {
         private const val K1 = 1.2
         private const val B = 0.75
@@ -173,7 +177,7 @@ class MemoryIndex(docs: List<IndexDoc>) {
     private val corpusText: String
 
     init {
-        val built = docs.map { d ->
+        val built = docsIn.map { d ->
             val chunks = MemoryChunker.chunkMarkdown(d.id, d.layer, d.text)
             chunks.map { c ->
                 val tokens = MemoryTokenizer.tokenize("${c.title}\n${c.text}")
@@ -289,7 +293,7 @@ object MemoryCatalog {
         val docs = ArrayList<IndexDoc>()
 
         fun doc(id: String, layer: String, title: String, text: String, path: String) =
-            IndexDoc("$scope:$id", layer, title, text, path, scope)
+            IndexDoc("$scope:$id", layer, title, text, path, scope, scopeId)
 
         // L1：一份（结构标题分块）
         val l1 = store.readL1(scopeId)
@@ -322,6 +326,25 @@ object MemoryCatalog {
                         docs.add(doc("L3:${f.name}", "L3", f.name.removeSuffix(".md"), text, "docs/${f.name}"))
                     }
                 }
+        }
+
+        // 技能笔记（notes/）：layer=N。正文 + 触发场景一起进索引——模型检索时说的是
+        // 「什么时候该用」，不是笔记标题；只索引正文会让 trigger 形同虚设。
+        for (f in store.listNoteFiles(scopeId)) {
+            val raw = runCatching { f.readText() }.getOrDefault("")
+            if (raw.isBlank()) continue
+            val id = f.name.removeSuffix(".md")
+            val note = SkillNoteRules.parse(raw, id).copy(id = id)
+            if (!note.active) continue
+            val body = buildString {
+                appendLine("# ${note.title}")
+                if (note.description.isNotBlank()) appendLine(note.description)
+                if (note.trigger.isNotBlank()) appendLine("When: ${note.trigger}")
+                appendLine(note.body)
+            }.trim()
+            if (body.isNotEmpty()) {
+                docs.add(doc("N:$id", "N", note.title, body, "notes/${f.name}"))
+            }
         }
 
         // L4：会话目录整体一份

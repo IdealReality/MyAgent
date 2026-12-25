@@ -31,6 +31,9 @@ private const val TAG = "TtsController"
 // so even a manual replay of the same chunk id would just replay the same old failure.
 private const val MAX_SYNTHESIS_ATTEMPTS = 2
 
+/** How often a streaming session's idle worker re-checks the queue for the next sentence. */
+private const val STREAM_IDLE_POLL_MS = 120L
+
 /**
  * Retries a cached suspending computation up to [maxAttempts] times, evicting the failed
  * [kotlinx.coroutines.Deferred] from [cache] before each retry so a fresh attempt (or a later
@@ -81,6 +84,10 @@ class TtsController(
     private var currentProvider: TTSProviderSetting? = null
     private var workerJob: Job? = null
     private var isPaused = false
+
+    // 流式会话：为 true 时 worker 在队列空后不退出，等下一句到达，避免每句之间
+    // isSpeaking / 播放状态抖动一次。见 beginStream/appendStream/endStream。
+    private var streamOpen = false
 
     // 队列与缓存（基于稳定 ID）
     private val queue: java.util.concurrent.ConcurrentLinkedQueue<TtsChunk> = java.util.concurrent.ConcurrentLinkedQueue()
@@ -150,6 +157,9 @@ class TtsController(
         if (newChunks.isEmpty()) return
 
         if (flush) {
+            // A flushing speak() is a self-contained playback, not a stream: let the worker end
+            // normally once this text is done.
+            streamOpen = false
             internalReset()
             allChunks.addAll(newChunks)
             queue.addAll(newChunks)
@@ -164,15 +174,49 @@ class TtsController(
         _totalChunks.update { queue.size }
         _error.update { null }
 
-        _playbackState.update {
-            it.copy(
+        _playbackState.update { state ->
+            state.copy(
                 currentChunkIndex = _currentChunk.value,
                 totalChunks = _totalChunks.value,
-                status = PlaybackStatus.Buffering
+                // Queueing one more sentence while audio is already playing must not flash the
+                // status back to Buffering (streaming queues a sentence every second or two).
+                status = when (state.status) {
+                    PlaybackStatus.Playing, PlaybackStatus.Paused -> state.status
+                    else -> PlaybackStatus.Buffering
+                },
             )
         }
 
         if (workerJob?.isActive != true) startWorker()
+    }
+
+    /**
+     * 开始一次流式朗读会话：后续 [appendStream] 的句子依次排队播放，中间的空档不会让
+     * worker 退出（否则每句之间 isSpeaking/播放状态都会抖一次）。
+     *
+     * @param flush true 时丢弃上一次尚未播完的内容（用户点了新的一轮），false 时直接接在后面。
+     */
+    fun beginStream(flush: Boolean = false) {
+        if (flush) {
+            internalReset()
+        }
+        streamOpen = true
+        if (workerJob?.isActive != true) startWorker()
+    }
+
+    /** 追加一句到流式会话；不打断当前正在播放的句子。 */
+    fun appendStream(text: String) {
+        if (text.isBlank()) return
+        if (!streamOpen) {
+            // 调用方忘了 beginStream：退化成一次普通追加，行为仍然正确。
+            streamOpen = true
+        }
+        speak(text, flush = false)
+    }
+
+    /** 结束流式会话：队列播完后 worker 自行退出，播放状态落到 Ended。 */
+    fun endStream() {
+        streamOpen = false
     }
 
     private fun internalReset() {
@@ -227,6 +271,7 @@ class TtsController(
 
     /** 停止并清空状态 */
     fun stop() {
+        streamOpen = false
         workerJob?.cancel()
         audio.stop()
         audio.clear()
@@ -266,7 +311,16 @@ class TtsController(
                         continue
                     }
 
-                    val chunk = queue.poll() ?: break
+                    val chunk = queue.poll()
+                    if (chunk == null) {
+                        // 流式会话中句子之间有静默期：worker 不能退出，否则每句之间
+                        // isSpeaking 与播放状态都抖一次、下一句到达还得重启一个协程。
+                        if (streamOpen) {
+                            delay(STREAM_IDLE_POLL_MS)
+                            continue
+                        }
+                        break
+                    }
 
                     // 更新状态（1-based）
                     _currentChunk.update { processedCount + 1 }
@@ -293,6 +347,9 @@ class TtsController(
 
                     // 播放
                     try {
+                        // 流式朗读的可见证据：每句的播放起点都带时间戳，logcat 里能对上
+                        // "生成开始" 与 "第一句出声" 的间隔。
+                        Log.d(TAG, "speak #${chunk.index}: ${chunk.text.take(40)}")
                         audio.play(response)
                     } catch (e: Exception) {
                         if (e is CancellationException) throw e
@@ -311,7 +368,7 @@ class TtsController(
                 }
             } finally {
                 _isSpeaking.update { false }
-                if (queue.isEmpty()) {
+                if (queue.isEmpty() && !streamOpen) {
                     _playbackState.update { it.copy(status = PlaybackStatus.Ended) }
                 }
             }

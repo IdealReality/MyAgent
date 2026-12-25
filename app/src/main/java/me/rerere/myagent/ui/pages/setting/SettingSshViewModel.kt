@@ -10,15 +10,11 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import me.rerere.myagent.data.ai.tools.local.SshHostProbe
-import me.rerere.myagent.data.ai.tools.local.forgetHostKey
-import me.rerere.myagent.data.ai.tools.local.knownHostsFile
 import me.rerere.myagent.data.db.entity.SshHostEntity
 import me.rerere.myagent.data.repository.SshHostRepository
-import me.rerere.myagent.data.ssh.KnownHostEntry
 import me.rerere.myagent.data.ssh.SshAuthMethod
 import me.rerere.myagent.data.ssh.SshHostDraft
 import me.rerere.myagent.data.ssh.isAllowedTerminalUrl
-import me.rerere.myagent.data.ssh.parseKnownHosts
 
 /** Outcome of the "test connection" button: a real JSch handshake, never a bare TCP probe. */
 data class SshTestResult(
@@ -49,8 +45,6 @@ class SettingSshViewModel(
     private val _hosts = MutableStateFlow<List<SshHostEntity>>(emptyList())
     val hosts: StateFlow<List<SshHostEntity>> = _hosts.asStateFlow()
 
-    private val _knownHosts = MutableStateFlow<List<KnownHostEntry>>(emptyList())
-    val knownHosts: StateFlow<List<KnownHostEntry>> = _knownHosts.asStateFlow()
 
     private val _testingName = MutableStateFlow<String?>(null)
     val testingName: StateFlow<String?> = _testingName.asStateFlow()
@@ -61,16 +55,9 @@ class SettingSshViewModel(
     fun refresh() {
         viewModelScope.launch {
             _hosts.value = withContext(Dispatchers.IO) { repository.getAll() }
-            reloadKnownHosts()
         }
     }
 
-    private suspend fun reloadKnownHosts() {
-        _knownHosts.value = withContext(Dispatchers.IO) {
-            val file = knownHostsFile(context)
-            if (file.exists()) parseKnownHosts(file.readText()) else emptyList()
-        }
-    }
 
     fun save(draft: SshHostDraft) {
         viewModelScope.launch {
@@ -117,15 +104,6 @@ class SettingSshViewModel(
         viewModelScope.launch {
             withContext(Dispatchers.IO) { repository.deleteByName(host.name) }
             refresh()
-        }
-    }
-
-    /** Forget every stored host key for [entry]'s pattern. Hashed entries cannot be mapped. */
-    fun forgetKey(entry: KnownHostEntry) {
-        if (entry.isHashed) return
-        viewModelScope.launch {
-            withContext(Dispatchers.IO) { forgetHostKey(context, entry.pattern) }
-            reloadKnownHosts()
         }
     }
 

@@ -1,5 +1,6 @@
 package me.rerere.myagent.data.ai.transformers
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -97,12 +98,48 @@ class TrpgStateReminderTransformerTest {
         val facts = (1..40).joinToString(",") { "{\"n\":$it,\"text\":\"很长的已发生事实第 $it 条，用来把快照撑长\"}" }
         val scene = "{\"campaign\":\"长模组\",\"facts\":[$facts]}"
         val file = kvFile("{\"trpg.sheets\":\"${sheets.replace("\"", "\\\"")}\",\"trpg.scene\":\"${scene.replace("\"", "\\\"")}\"}")
-
         val text = buildTrpgStateBlock(file, maxChars = 260)!!
         assertTrue("within budget: ${text.length}", text.length <= 260 + 64)
         assertTrue("keeps the sheet half", text.contains("HP 1/10"))
         assertTrue("closes the block", text.contains("</trpg_state>"))
         assertTrue("marks truncation", text.contains("已截断"))
         assertFalse("does not double-close", text.contains("</trpg_state></trpg_state>"))
+    }
+
+    @Test
+    fun `namespaced state is invisible to other assistants`() {
+        val file = kvFile("""{"assistant:A\u0001trpg.scene":"{\"campaign\":\"A团\"}"}""")
+        assertNotNull(buildTrpgStateBlock(file, 1200, "assistant:A"))
+        assertNull(buildTrpgStateBlock(file, 1200, "assistant:B"))
+        // 未分区视图也看不到：这是「不同跑团助手不串台」的判据。
+        assertNull(buildTrpgStateBlock(file, 1200, null))
+    }
+
+    @Test
+    fun `legacy global state is adopted exactly once`() {
+        val file = kvFile("""{"trpg.scene":"{\"campaign\":\"旧团\"}"}""")
+        assertEquals(1, adoptUnscopedTrpgState(file, "assistant:A"))
+        assertNotNull(buildTrpgStateBlock(file, 1200, "assistant:A"))
+        assertEquals(0, adoptUnscopedTrpgState(file, "assistant:B"))
+        assertNull(buildTrpgStateBlock(file, 1200, "assistant:B"))
+    }
+
+    @Test
+    fun `prompt naming trpg tools with the switch off yields a setup reminder`() {
+        val text = trpgPromptMismatchReminder(
+            "检定时调用 trpg_dice，状态用 trpg_sheet 落地，场景用 trpg_scene。"
+        )
+        assertNotNull(text)
+        assertTrue(text!!.contains("trpg_setup"))
+        assertTrue(text.contains("跑团状态快照"))
+        assertTrue("must forbid invented rolls", text.contains("不要编造点数"))
+    }
+
+    @Test
+    fun `ordinary prompt and near-miss names yield no setup reminder`() {
+        assertNull(trpgPromptMismatchReminder(""))
+        assertNull(trpgPromptMismatchReminder("你是一个简洁的助手。"))
+        // `trpg_notes` is not one of the four tools; the prefix alone must not trigger.
+        assertNull(trpgPromptMismatchReminder("把过程记在 trpg_notes 里。"))
     }
 }

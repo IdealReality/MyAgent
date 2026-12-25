@@ -83,7 +83,7 @@
   <!-- Signature-protected permission exposed by the co-signed agent-keyboard IME. Granted
        at install time because both apps are signed with the same key; lets MyAgent bind
        agent-keyboard's KeyboardApiService and drive the active text field over AIDL. -->
-  <uses-permission android:name="dev.patrickgold.florisboard.permission.AGENT_KEYBOARD_API" />
+  <uses-permission android:name="com.cyletix.cyime.permission.AGENT_KEYBOARD_API" />
 
   <!-- Shizuku's documented setup: gates the pre-v11 (API 23) provider handshake path some
        older Shizuku server builds still use. Also merged in automatically from the
@@ -121,7 +121,7 @@
     </intent>
     <!-- Android 11+ package visibility: required so KeyboardApiClient can bindService into
          the agent-keyboard package. Without this the bind silently fails on API 30+. -->
-    <package android:name="dev.patrickgold.florisboard" />
+    <package android:name="com.cyletix.cyime" />
     <!-- Android 11+ package visibility: required so ShizukuManager.isInstalled can see the
          Shizuku app (moe.shizuku.privileged.api) without QUERY_ALL_PACKAGES. -->
     <package android:name="moe.shizuku.privileged.api" />
@@ -132,6 +132,10 @@
     </intent>
   </queries>
 
+  <!-- [agent-keyboard] 键盘侧（同签名的 CyIME）可把选中文字发给本应用做一次性处理 -->
+  <permission
+      android:name="com.myagent.app.permission.AGENT_API"
+      android:protectionLevel="signature" />
   <application
     android:name=".MyAgentApp"
     android:largeHeap="true"
@@ -306,7 +310,9 @@
          until the user explicitly opts in via Settings. -->
     <receiver
       android:name=".automation.ExternalAutomationReceiver"
-      android:exported="true">
+      android:exported="true"
+      tools:ignore="ExportedReceiver"><!-- exported on purpose: callers are gated in
+      ExternalAutomationDispatcher (default-deny until the user opts in), not by a permission. -->
       <intent-filter>
         <action android:name="me.rerere.myagent.RUN_TASK" />
       </intent-filter>
@@ -453,6 +459,12 @@
         android:value="androidx.startup"
         tools:node="remove" />
     </provider>
+      <!-- [agent-keyboard] 键盘→agent 的一次性问答服务 -->
+    <service
+        android:name="me.rerere.myagent.service.AgentApiService"
+        android:exported="true"
+        android:permission="com.myagent.app.permission.AGENT_API" />
   </application>
 
 </manifest>
+

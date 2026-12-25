@@ -189,7 +189,14 @@ object PermissionInventory {
             )
         }
 
-        val protectionBase = info.protection
+        // PermissionInfo#getProtection is API 28+; the deprecated protectionLevel field carries
+        // the same base value on older releases.
+        val protectionBase = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            info.protection
+        } else {
+            @Suppress("DEPRECATION")
+            info.protectionLevel and PermissionInfo.PROTECTION_MASK_BASE
+        }
         val isDangerous = protectionBase == PermissionInfo.PROTECTION_DANGEROUS
         val granted = ContextCompat.checkSelfPermission(context, perm) ==
             PackageManager.PERMISSION_GRANTED

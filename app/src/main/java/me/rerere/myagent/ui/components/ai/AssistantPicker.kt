@@ -62,6 +62,7 @@ fun AssistantPicker(
     val state = rememberAssistantState(settings, onUpdateSettings)
     val defaultAssistantName = stringResource(R.string.assistant_page_default_assistant)
     var showPicker by remember { mutableStateOf(false) }
+    val navController = LocalNavController.current
 
     NavigationDrawerItem(
         icon = {
@@ -99,7 +100,13 @@ fun AssistantPicker(
             currentAssistant = state.currentAssistant,
             onAssistantSelected = { assistant ->
                 showPicker = false
-                state.setSelectAssistant(assistant)
+                // 带 Web 控制台地址的助手不是聊天助手：选中即打开它对应的 agent 工具端网页。
+                val webConsoleUrl = assistant.webConsoleUrl
+                if (!webConsoleUrl.isNullOrBlank()) {
+                    navController.navigate(Screen.WebView(webConsoleUrl, "assistant-${assistant.id}"))
+                } else {
+                    state.setSelectAssistant(assistant)
+                }
             },
             onDismiss = {
                 showPicker = false

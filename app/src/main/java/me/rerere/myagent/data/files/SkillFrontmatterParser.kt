@@ -30,6 +30,60 @@ object SkillFrontmatterParser {
         return content.substring(endRange.last + 1).trimStart('\r', '\n')
     }
 
+    /**
+     * Rewrite a single scalar field in the YAML frontmatter block, inserting it when absent.
+     * Returns null when [content] has no frontmatter block at all (a skill must keep its
+     * `name:`/`description:` header, so silently prepending one would be a different edit).
+     *
+     * Line-oriented on purpose: this edits exactly one `key: value` line and leaves every
+     * other byte — comments, ordering, the body — untouched. The result is re-parsed by the
+     * caller before it reaches disk.
+     */
+    fun upsertField(content: String, key: String, value: String): String? {
+        if (!content.startsWith("---")) return null
+        val endRange = findFrontmatterEndRange(content) ?: return null
+        val head = content.substring(0, 3)
+        val yaml = content.substring(3, endRange.first)
+        val tail = content.substring(endRange.first)
+        val line = Regex("""(?m)^[ \t]*${Regex.escape(key)}[ \t]*:[^\n]*$""")
+        val rendered = "$key: ${yamlScalar(value)}"
+        val updated = if (line.containsMatchIn(yaml)) {
+            line.replace(yaml) { rendered }
+        } else {
+            val trimmed = yaml.trimEnd('\r', '\n')
+            "$trimmed\n$rendered\n"
+        }
+        return head + updated + tail
+    }
+
+    /**
+     * Render [value] as a YAML scalar that parses back to the same string.
+     *
+     * The naive `key: value` form silently changes meaning for values that start with an
+     * indicator character (`-`, `?`, `:`, `"`, `'`, `&`, `*`, `!`, `|`, `>`, `%`, `@`, `` ` ``,
+     * `{`, `[`, `,`, `#`), contain `: ` / ` #`, or have leading/trailing whitespace — and an
+     * unterminated quote makes the whole frontmatter unparseable, which would take a skill's
+     * `name:`/`description:` down with it. Anything outside the conservative plain-scalar set
+     * is double-quoted with `\` and `"` escaped, the one form YAML always round-trips.
+     */
+    private fun yamlScalar(value: String): String {
+        val needsQuoting = value.isEmpty() ||
+            value != value.trim() ||
+            value.first() in "-?:,[]{}#&*!|>'\"%@`" ||
+            value.contains(": ") ||
+            value.contains(" #") ||
+            value.contains(':') && value.endsWith(':') ||
+            value.contains('\n')
+        if (!needsQuoting) return value
+        val escaped = value
+            .replace("\\", "\\\\")
+            .replace("\"", "\\\"")
+            .replace("\n", "\\n")
+            .replace("\r", "\\r")
+        return "\"$escaped\""
+    }
+
+
     private fun findFrontmatterEndRange(content: String): IntRange? {
         if (!content.startsWith("---")) return null
         return frontmatterEndRegex.find(content, startIndex = 3)?.range

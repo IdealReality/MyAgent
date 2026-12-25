@@ -138,8 +138,11 @@ export function ConversationQuickJump({ items }: ConversationQuickJumpProps) {
   }
 
   return (
-    <div className="pointer-events-none absolute inset-y-0 left-1/2 z-20 hidden w-full max-w-3xl -translate-x-1/2 lg:block">
-      <div className="pointer-events-auto absolute top-1/2 -right-5 -translate-y-1/2">
+    <div
+      data-quick-jump
+      className="pointer-events-none absolute inset-y-0 left-1/2 z-20 hidden w-full max-w-3xl -translate-x-1/2 lg:block"
+    >
+      <div className="pointer-events-auto absolute top-1/2 -right-6 max-h-[70vh] -translate-y-1/2 overflow-y-auto">
         <div className="flex flex-col items-start gap-1">
           {items.map((item, index) => {
             const isActive = activeMessageId === item.id;

@@ -89,6 +89,14 @@ enum class AgentRunStatus {
     /** Tool-approval prompt is up; counts as not-running. */
     awaiting_approval,
 
+    /**
+     * The run parked itself to wait for the user's answer (an `ask_user` call raised in a
+     * context with no interactive surface, e.g. a scheduled job). Not terminal: the answer
+     * arrives in the conversation and the work continues there, but the ledger must show
+     * something a person can act on instead of a stale `running` row.
+     */
+    awaiting_answer,
+
     /** Actively executing. */
     running,
 

@@ -45,7 +45,6 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.SheetValue
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -77,6 +76,7 @@ import me.rerere.myagent.ui.context.LocalTTSState
 import me.rerere.myagent.ui.pages.setting.components.ASRProviderConfigure
 import me.rerere.myagent.ui.pages.setting.components.TTSProviderConfigure
 import me.rerere.myagent.ui.theme.CustomColors
+import me.rerere.myagent.ui.util.movedTo
 import me.rerere.myagent.utils.plus
 import me.rerere.tts.provider.TTSProviderSetting
 import org.koin.androidx.compose.koinViewModel
@@ -304,10 +304,11 @@ private fun TTSProviderList(
     // The list owns a non-draggable header (the playback-behaviour card) at index 0, so the
     // reorder callback's LazyList indices are shifted by one relative to `settings.ttsProviders`.
     val reorderableState = rememberReorderableLazyListState(lazyListState) { from, to ->
-        val newProviders = settings.ttsProviders.toMutableList().apply {
-            add(to.index - 1, removeAt(from.index - 1))
-        }
-        onUpdateSettings(settings.copy(ttsProviders = newProviders))
+        onUpdateSettings(
+            settings.copy(
+                ttsProviders = settings.ttsProviders.movedTo(from.index - 1, to.index - 1)
+            )
+        )
     }
 
     LazyColumn(
@@ -384,10 +385,11 @@ private fun ASRProviderList(
 ) {
     val lazyListState = rememberLazyListState()
     val reorderableState = rememberReorderableLazyListState(lazyListState) { from, to ->
-        val newProviders = settings.asrProviders.toMutableList().apply {
-            add(to.index, removeAt(from.index))
-        }
-        onUpdateSettings(settings.copy(asrProviders = newProviders))
+        onUpdateSettings(
+            settings.copy(
+                asrProviders = settings.asrProviders.movedTo(from.index, to.index)
+            )
+        )
     }
 
     LazyColumn(
@@ -669,8 +671,8 @@ private fun TTSProviderItem(
 ) {
     var showDropdownMenu by remember { mutableStateOf(false) }
     val tts = LocalTTSState.current
-    val isSpeaking by tts.isSpeaking.collectAsState()
-    val isAvailable by tts.isAvailable.collectAsState()
+    val isSpeaking by tts.isSpeaking.collectAsStateWithLifecycle()
+    val isAvailable by tts.isAvailable.collectAsStateWithLifecycle()
 
     Card(
         modifier = modifier,
@@ -987,6 +989,18 @@ private fun TtsPlaybackBehaviourCard(
                     checked = displaySetting.autoPlayTTSAfterGeneration,
                     onCheckedChange = {
                         onUpdateSettings(settings.copy(displaySetting = displaySetting.copy(autoPlayTTSAfterGeneration = it)))
+                    }
+                )
+            },
+        )
+        item(
+            headlineContent = { Text(stringResource(R.string.setting_display_page_tts_stream_title)) },
+            supportingContent = { Text(stringResource(R.string.setting_display_page_tts_stream_desc)) },
+            trailingContent = {
+                Switch(
+                    checked = displaySetting.ttsStreamWhileGenerating,
+                    onCheckedChange = {
+                        onUpdateSettings(settings.copy(displaySetting = displaySetting.copy(ttsStreamWhileGenerating = it)))
                     }
                 )
             },

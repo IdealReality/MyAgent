@@ -39,6 +39,7 @@ class PluginSlotActionTest {
             manifest: PluginManifest,
             toolName: String,
             argsJson: String,
+            namespace: String?,
         ): PluginInvocation = PluginInvocation(ok = true, text = "tool")
 
         override suspend fun invokeHook(
@@ -46,6 +47,7 @@ class PluginSlotActionTest {
             manifest: PluginManifest,
             hookName: String,
             argsJson: String,
+            namespace: String?,
         ): PluginInvocation {
             hookCalls += "${manifest.id}:$hookName"
             val text = hookByPlugin[manifest.id]
@@ -57,6 +59,7 @@ class PluginSlotActionTest {
             manifest: PluginManifest,
             actionName: String,
             argsJson: String,
+            namespace: String?,
         ): PluginInvocation {
             actionCalls += "${manifest.id}:$actionName"
             return actionResult

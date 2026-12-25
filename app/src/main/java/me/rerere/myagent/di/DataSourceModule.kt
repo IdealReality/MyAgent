@@ -32,6 +32,8 @@ import me.rerere.myagent.data.gemini.GeminiProvider
 import me.rerere.myagent.data.grok.GrokProvider
 import me.rerere.myagent.data.datastore.SettingsStore
 import me.rerere.myagent.data.sync.BackupManager
+import me.rerere.myagent.ui.hooks.CustomTtsState
+import me.rerere.myagent.ui.hooks.CustomTtsStateImpl
 import me.rerere.myagent.data.db.AppDatabaseFactory
 import me.rerere.myagent.data.db.AppDatabase
 import me.rerere.myagent.data.db.fts.MessageFtsManager
@@ -47,6 +49,7 @@ import me.rerere.search.SearchService
 import me.rerere.myagent.data.sync.S3Sync
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.logging.HttpLoggingInterceptor
 import org.koin.dsl.module
 import org.koin.core.qualifier.named
@@ -62,9 +65,20 @@ import me.rerere.myagent.data.usage.UsageLedger
 import me.rerere.myagent.data.usage.UsageLedgerDatabase
 import me.rerere.myagent.data.usage.UsageLedgerDatabaseFactory
 import me.rerere.myagent.data.usage.decorateForUsage
+import me.rerere.myagent.ui.hooks.readBooleanPreference
+
+/**
+ * 强制 HTTP/1.1 的开关，给 HTTP/2 兼容性不好的代理环境用。
+ * 放在 SharedPreferences 里：OkHttpClient 在启动时就会构建，那时 Settings 可能还没读完，协议只能在构建时同步决定，改了要重启才生效
+ * 移植自 rikkahub upstream a257c2561。
+ */
+const val FORCE_HTTP1_PREFERENCE = "network_force_http1"
 
 val dataSourceModule = module {
     single {
+        // behaviorRecorder 不在这里注入：SettingsStore ← BehaviorRecorder ← engine ←
+        // vectorIndex ← VectorStore ← SettingsStore 会成环（启动即 StackOverflow）。由
+        // SettingsStore 在首次写设置时向 Koin 取，见 PreferencesStore.settingsBehaviorRecorder。
         SettingsStore(context = get(), scope = get())
     }
 
@@ -168,7 +182,21 @@ val dataSourceModule = module {
         )
     }
 
-    single { me.rerere.myagent.data.memory.AssistantMemoryEngine(context = get()) }
+    single { me.rerere.myagent.data.vector.EmbeddingRuntime(context = get(), settingsStore = get()) }
+
+    // 记忆的稠密检索：与工作区文档共用同一个 vector_chunk 表（集合名前缀 memory:）。
+    single { me.rerere.myagent.data.memory.MemoryVectorIndex(store = get()) }
+
+    single {
+        me.rerere.myagent.data.memory.AssistantMemoryEngine(
+            context = get(),
+            embeddingRuntime = get(),
+            vectorIndex = get(),
+        )
+    }
+
+    // 行为记忆：工具调用 / 设置变更 / 页面访问 → 行为流（见 data/behavior）。
+    single { me.rerere.myagent.data.behavior.BehaviorRecorder(engine = get()) }
 
     single {
         GenerationLoop(
@@ -179,6 +207,7 @@ val dataSourceModule = module {
             aiLoggingManager = get(),
             systemPromptBuilder = get(),
             pluginRegistry = get(),
+            behaviorRecorder = get(),
         )
     }
 
@@ -219,6 +248,11 @@ val dataSourceModule = module {
             .followSslRedirects(true)
             .followRedirects(true)
             .retryOnConnectionFailure(true)
+            .apply {
+                if (get<Context>().readBooleanPreference(FORCE_HTTP1_PREFERENCE, false)) {
+                    protocols(listOf(Protocol.HTTP_1_1))
+                }
+            }
             // This one client carries EVERY conversation, cron job, workflow and sub-agent. OkHttp
             // caps concurrent requests PER HOST at 5 by default, and a streamed reply holds its
             // slot for the whole turn (tens of seconds to minutes). With several chats - or one
@@ -433,6 +467,11 @@ val dataSourceModule = module {
     }
 
     single { BackupManager(context = get(), database = get(), settingsStore = get(), json = get()) }
+
+    // Process-wide TTS state: the chat screen and the quick-chat overlay used to build their own
+    // CustomTtsState (each with its own TtsController + ExoPlayer), so speech started in one
+    // surface kept playing underneath the other.
+    single<CustomTtsState> { CustomTtsStateImpl(context = get(), settingsStore = get()) }
 
     single {
         WebDavSync(

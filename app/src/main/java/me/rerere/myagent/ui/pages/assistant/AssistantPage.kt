@@ -22,6 +22,7 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
@@ -59,21 +60,30 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.util.fastForEach
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import me.rerere.hugeicons.stroke.MoreVertical
+import me.rerere.hugeicons.stroke.QrCode01
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.platform.LocalContext
+import io.github.g00fy2.quickie.QRResult
+import io.github.g00fy2.quickie.ScanQRCode
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import me.rerere.myagent.R
+import me.rerere.myagent.utils.ImageUtils
 import me.rerere.myagent.Screen
 import me.rerere.myagent.data.datastore.Settings
 import me.rerere.myagent.data.model.Assistant
-import me.rerere.myagent.data.model.AssistantMemory
 import me.rerere.myagent.ui.components.nav.BackButton
 import me.rerere.myagent.ui.components.ui.FormItem
-import me.rerere.myagent.ui.components.ui.Tag
-import me.rerere.myagent.ui.components.ui.TagType
 import me.rerere.myagent.ui.components.ui.AssistantAvatar
 import me.rerere.myagent.ui.context.LocalNavController
 import me.rerere.myagent.ui.hooks.EditState
@@ -81,7 +91,6 @@ import me.rerere.myagent.ui.hooks.EditStateContent
 import me.rerere.myagent.ui.hooks.heroAnimation
 import me.rerere.myagent.ui.hooks.useEditState
 import me.rerere.myagent.ui.modifier.onClick
-import me.rerere.myagent.ui.pages.assistant.detail.AssistantExternalToolsContent
 import me.rerere.myagent.ui.pages.assistant.detail.AssistantImporter
 import me.rerere.myagent.ui.theme.CustomColors
 import org.koin.androidx.compose.koinViewModel
@@ -93,8 +102,13 @@ import androidx.compose.foundation.lazy.items as lazyItems
 @Composable
 fun AssistantPage(vm: AssistantVM = koinViewModel()) {
     val settings by vm.settings.collectAsStateWithLifecycle()
+    var pendingWebUrl by remember { mutableStateOf<String?>(null) }
     val createState = useEditState<Assistant> {
-        vm.addAssistant(it)
+        // 「外部工具」里填的链接单独留一份：草稿的 currentState 在 confirm 时可能已被
+        // 其它字段的重组覆盖，这里合并一次最可靠。
+        val merged = it.copy(webConsoleUrl = pendingWebUrl ?: it.webConsoleUrl)
+        pendingWebUrl = null
+        vm.addAssistant(merged)
     }
     val navController = LocalNavController.current
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
@@ -215,13 +229,9 @@ fun AssistantPage(vm: AssistantVM = koinViewModel()) {
                         state = reorderableState,
                         key = assistant.id,
                     ) { isDragging ->
-                        val memories by vm.getMemories(assistant).collectAsStateWithLifecycle(
-                            initialValue = emptyList(),
-                        )
                         AssistantItem(
                             assistant = assistant,
                             settings = settings,
-                            memories = memories,
                             onEdit = {
                                 navController.navigate(Screen.AssistantDetail(id = assistant.id.toString()))
                             },
@@ -260,7 +270,7 @@ fun AssistantPage(vm: AssistantVM = koinViewModel()) {
         }
     }
 
-    AssistantCreationSheet(createState)
+    AssistantCreationSheet(createState, pendingWebUrl) { pendingWebUrl = it }
 
     // 操作菜单 Bottom Sheet
     actionSheetAssistant?.let { assistant ->
@@ -361,6 +371,8 @@ private fun AssistantTagsFilterRow(
 @Composable
 private fun AssistantCreationSheet(
     state: EditState<Assistant>,
+    pendingWebUrl: String?,
+    onPendingWebUrlChange: (String?) -> Unit,
 ) {
     state.EditStateContent { assistant, update ->
         var showImporter by remember { mutableStateOf(false) }
@@ -415,8 +427,8 @@ private fun AssistantCreationSheet(
                             onClick = { showExternalTools = true },
                             modifier = Modifier.weight(1f),
                         ) {
-                            val selected = assistant.mcpServers.size
-                            Text(if (selected > 0) "外部工具 ($selected)" else "外部工具")
+                            // 这里只反映「有没有配远程页面」；MCP 授权在助手详情的 MCP 页。
+                            Text(if (!assistant.webConsoleUrl.isNullOrBlank()) "外部工具 ✓" else "外部工具")
                         }
                     }
 
@@ -451,43 +463,125 @@ private fun AssistantCreationSheet(
         }
 
         if (showExternalTools) {
-            Dialog(onDismissRequest = { showExternalTools = false }) {
-                Surface(
-                    shape = MaterialTheme.shapes.extraLarge,
-                    color = MaterialTheme.colorScheme.surface,
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(max = 620.dp)
-                            .padding(20.dp),
-                        verticalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text("外部工具", style = MaterialTheme.typography.titleLarge)
-                            Text(
-                                "勾选后，这个助手的模型可以调用对应主机上的工具。",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
+            // 「外部工具」不再是一张 MCP 清单：这里只收一个 Web 控制台地址。
+            // MCP 服务器的授权仍在助手详情的 MCP 页（AssistantMcpPage）。
+            var webUrl by remember(assistant.id) { mutableStateOf(assistant.webConsoleUrl.orEmpty()) }
+            var qrHint by remember(assistant.id) { mutableStateOf<String?>(null) }
+            val qrContext = LocalContext.current
+            val qrScope = rememberCoroutineScope()
+
+            // 只有 http(s) 网址才落进「链接」框；其它文本只提示、不写入。
+            fun applyScanned(raw: String?) {
+                val text = raw?.trim().orEmpty()
+                if (text.isEmpty()) {
+                    qrHint = "没认到二维码内容"
+                    return
+                }
+                if (!text.startsWith("http://", true) && !text.startsWith("https://", true)) {
+                    qrHint = "扫到的内容不是网址，未填入"
+                    return
+                }
+                webUrl = text
+                // OMP Studio 的配对码是 `<origin>/#pair=<code>`，一次性、60 秒过期：
+                // 只提示时效，不去剥 hash —— 页面靠它换 cookie。
+                val isPairing = text.contains("#pair=") || text.contains("?pair=")
+                qrHint = if (isPairing) "OMP 配对码：保存后立刻打开本助手完成配对，码 60 秒过期" else null
+            }
+
+            val scanLauncher = rememberLauncherForActivityResult(ScanQRCode()) { result ->
+                when (result) {
+                    is QRResult.QRSuccess -> applyScanned(result.content.rawValue)
+                    QRResult.QRMissingPermission -> qrHint = "没有相机权限，去系统设置里给本应用开相机"
+                    is QRResult.QRError -> qrHint = "扫码失败：${result.exception.message.orEmpty()}"
+                    QRResult.QRUserCanceled -> Unit
+                }
+            }
+            val pickImageLauncher = rememberLauncherForActivityResult(
+                ActivityResultContracts.PickVisualMedia()
+            ) { uri ->
+                if (uri != null) {
+                    qrScope.launch {
+                        // 解码要读整张图，放 IO 线程，别占主线程。
+                        val raw = withContext(Dispatchers.IO) {
+                            ImageUtils.decodeQRCodeFromUri(qrContext, uri)
                         }
-                        AssistantExternalToolsContent(
-                            assistant = assistant,
-                            // 新建助手是一份草稿，没有并发写入；用当前草稿套 transform 即可。
-                            onUpdateAssistantTransform = { transform -> update(transform(assistant)) },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .weight(1f, fill = false),
-                        )
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
-                        ) {
-                            TextButton(onClick = { showExternalTools = false }) { Text("完成") }
-                        }
+                        applyScanned(raw)
                     }
                 }
             }
+
+            AlertDialog(
+                onDismissRequest = { showExternalTools = false },
+                title = { Text("外部工具") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(
+                            "选中这个助手时直接打开该地址。留空等于退出 Web 助手模式。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        // 选中这个助手时打开哪一页。
+                        OutlinedTextField(
+                            value = webUrl,
+                            onValueChange = {
+                                webUrl = it.trim()
+                                qrHint = null
+                            },
+                            label = { Text("链接") },
+                            placeholder = { Text("http://192.168.1.106:8090") },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                            trailingIcon = {
+                                IconButton(onClick = { scanLauncher.launch(null) }) {
+                                    Icon(HugeIcons.QrCode01, contentDescription = "扫二维码填链接")
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            OutlinedButton(
+                                onClick = { scanLauncher.launch(null) },
+                                modifier = Modifier.weight(1f),
+                            ) { Text("扫二维码") }
+                            OutlinedButton(
+                                onClick = {
+                                    pickImageLauncher.launch(
+                                        androidx.activity.result.PickVisualMediaRequest(
+                                            ActivityResultContracts.PickVisualMedia.ImageOnly
+                                        )
+                                    )
+                                },
+                                modifier = Modifier.weight(1f),
+                            ) { Text("从相册选图") }
+                        }
+                        qrHint?.let { hint ->
+                            Text(
+                                hint,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (hint.startsWith("OMP 配对码")) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.error
+                                },
+                            )
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        val url = webUrl.trim().ifBlank { null }
+                        update(assistant.copy(webConsoleUrl = url))
+                        onPendingWebUrlChange(url)
+                        showExternalTools = false
+                    }) { Text("保存") }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showExternalTools = false }) { Text("取消") }
+                },
+            )
         }
     }
 }
@@ -498,7 +592,6 @@ private fun AssistantItem(
     assistant: Assistant,
     settings: Settings,
     modifier: Modifier = Modifier,
-    memories: List<AssistantMemory>,
     onEdit: () -> Unit,
     onShowActions: () -> Unit,
 ) {
@@ -548,12 +641,6 @@ private fun AssistantItem(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    if (assistant.enableMemory) {
-                        Tag(type = TagType.SUCCESS) {
-                            Text(stringResource(R.string.assistant_page_memory_count, memories.size))
-                        }
-                    }
-
                     if (assistant.tags.isNotEmpty()) {
                         assistant.tags.take(2).fastForEach { tagId ->
                             val tag = settings.assistantTags.find { it.id == tagId }

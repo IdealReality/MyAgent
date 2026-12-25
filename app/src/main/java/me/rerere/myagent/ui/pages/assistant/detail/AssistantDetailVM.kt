@@ -9,7 +9,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -22,13 +21,12 @@ import me.rerere.myagent.data.files.FilesManager
 import me.rerere.myagent.data.files.SkillManager
 import me.rerere.myagent.data.files.SkillMetadata
 import me.rerere.myagent.data.model.Assistant
-import me.rerere.myagent.data.model.AssistantMemory
 import me.rerere.myagent.data.model.Avatar
 import me.rerere.myagent.data.model.Tag
 import me.rerere.myagent.data.repository.FolderRepository
-import me.rerere.myagent.data.repository.MemoryRepository
 import me.rerere.myagent.data.repository.WorkspaceRepository
 import me.rerere.myagent.subagent.SubAgentArchiveRules
+import me.rerere.myagent.ui.pages.assistant.AssistantTagBinding
 import kotlin.uuid.Uuid
 
 private const val TAG = "AssistantDetailVM"
@@ -36,7 +34,6 @@ private const val TAG = "AssistantDetailVM"
 class AssistantDetailVM(
     private val id: String,
     private val settingsStore: SettingsStore,
-    private val memoryRepository: MemoryRepository,
     private val filesManager: FilesManager,
     private val skillManager: SkillManager,
     private val workspaceRepository: WorkspaceRepository,
@@ -69,18 +66,6 @@ class AssistantDetailVM(
             AssistantResolver.byId(settings, assistantId) ?: Assistant()
         }.stateIn(
             scope = viewModelScope, started = SharingStarted.Eagerly, initialValue = Assistant()
-        )
-
-    val memories = assistant
-        .flatMapLatest { currentAssistant ->
-            if (currentAssistant.useGlobalMemory) {
-                memoryRepository.getGlobalMemoriesFlow()
-            } else {
-                memoryRepository.getMemoriesOfAssistantFlow(assistantId.toString())
-            }
-        }
-        .stateIn(
-            scope = viewModelScope, started = SharingStarted.Eagerly, initialValue = emptyList()
         )
 
     val providers = settingsStore
@@ -136,61 +121,22 @@ class AssistantDetailVM(
         }
     }
 
+    /**
+     * 新建/勾选/移除标签。绑定与标签库必须一次提交：分两步写的时候，后跑的清理协程会在
+     * 绑定落盘之前读到「这个新标签没人用」，把刚建的标签删掉（表现就是新建标签后标签消失）。
+     * 见 [AssistantTagBinding]。
+     */
     fun updateTags(tagIds: List<Uuid>, tags: List<Tag>) {
         viewModelScope.launch {
-            val settings = settings.value
-            settingsStore.update(
-                settings = settings.copy(
-                    assistantTags = tags
+            settingsStore.update { current ->
+                AssistantTagBinding.apply(
+                    settings = current,
+                    assistantId = assistantId,
+                    tagIds = tagIds,
+                    tags = tags,
                 )
-            )
-            update(
-                assistant.value.copy(
-                    tags = tagIds.toList()
-                )
-            )
+            }
             Log.d(TAG, "updateTags: ${tagIds.joinToString(",")}")
-            cleanupUnusedTags()
-        }
-    }
-
-    fun cleanupUnusedTags() {
-        viewModelScope.launch {
-            val settings = settings.value
-            val validTagIds = settings.assistantTags.map { it.id }.toSet()
-
-            // 清理 assistant 中的无效 tag id
-            val cleanedAssistants = settings.assistants.map { assistant ->
-                val validTags = assistant.tags.filter { tagId ->
-                    validTagIds.contains(tagId)
-                }
-                if (validTags.size != assistant.tags.size) {
-                    assistant.copy(tags = validTags)
-                } else {
-                    assistant
-                }
-            }
-
-            // 获取清理后的 assistant 中使用的 tag id
-            val usedTagIds = cleanedAssistants.flatMap { it.tags }.toSet()
-
-            // 清理未使用的 tags
-            val cleanedTags = settings.assistantTags.filter { tag ->
-                usedTagIds.contains(tag.id)
-            }
-
-            // 检查是否需要更新
-            val needUpdateAssistants = cleanedAssistants != settings.assistants
-            val needUpdateTags = cleanedTags.size != settings.assistantTags.size
-
-            if (needUpdateAssistants || needUpdateTags) {
-                settingsStore.update(
-                    settings = settings.copy(
-                        assistants = cleanedAssistants,
-                        assistantTags = cleanedTags
-                    )
-                )
-            }
         }
     }
 
@@ -236,38 +182,6 @@ class AssistantDetailVM(
                     }
                 )
             }
-        }
-    }
-
-    fun addMemory(memory: AssistantMemory) {
-        viewModelScope.launch {
-            val memoryAssistantId = if (assistant.value.useGlobalMemory) {
-                MemoryRepository.GLOBAL_MEMORY_ID
-            } else {
-                assistantId.toString()
-            }
-            memoryRepository.addMemory(
-                assistantId = memoryAssistantId,
-                content = memory.content
-            )
-        }
-    }
-
-    fun updateMemory(memory: AssistantMemory) {
-        viewModelScope.launch {
-            runCatching {
-                memoryRepository.updateContent(id = memory.id, content = memory.content)
-            }.onFailure {
-                // The record may have been deleted (e.g. by the memory tool) between opening
-                // the editor and saving; don't crash the VM scope, the update is moot.
-                Log.e(TAG, "Failed to update memory #${memory.id}", it)
-            }
-        }
-    }
-
-    fun deleteMemory(memory: AssistantMemory) {
-        viewModelScope.launch {
-            memoryRepository.deleteMemory(id = memory.id)
         }
     }
 

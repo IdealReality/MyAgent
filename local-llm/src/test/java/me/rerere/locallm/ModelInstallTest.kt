@@ -135,10 +135,11 @@ class ModelInstallTest {
     @Test fun `targetFile builds a path under the runtime-specific subdir`() {
         val baseDir = File("/data/data/com.test/files/local-models")
         val out = ModelInstall.targetFile(baseDir, LocalRuntime.LiteRT, "model.task")
-        assertEquals(
-            "/data/data/com.test/files/local-models/litert/model.task",
-            out.absolutePath,
-        )
+        // Compare through File so the assertion holds on hosts where the separator is not '/'
+        // (the device is always '/', but these unit tests also run on a desktop JVM).
+        assertEquals("model.task", out.name)
+        assertEquals("litert", out.parentFile?.name)
+        assertEquals(baseDir.path, out.parentFile?.parentFile?.path)
     }
 
     // normalizeHuggingFaceUrl ---------------------------------------------------

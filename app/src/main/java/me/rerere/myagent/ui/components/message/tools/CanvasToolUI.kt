@@ -25,14 +25,17 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
+import me.rerere.myagent.R
 import me.rerere.myagent.data.ai.tools.local.canvasStoreDir
 import me.rerere.myagent.ui.components.richtext.WebPreview
 import me.rerere.myagent.ui.components.richtext.WebPreviewKind
@@ -42,6 +45,7 @@ import me.rerere.myagent.ui.components.webview.WEB_VIEW_BASE_URL
 import me.rerere.myagent.ui.components.webview.WebContent
 import me.rerere.myagent.ui.components.webview.WebView
 import me.rerere.myagent.ui.components.webview.WebViewState
+import me.rerere.myagent.ui.pages.chat.rememberHeavyContentSuspended
 import androidx.compose.ui.graphics.Color as ComposeColor
 import android.graphics.Color as AndroidColor
 import java.io.File
@@ -101,7 +105,11 @@ private class CanvasBridge(
         main.post {
             val manager = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
             manager?.setPrimaryClip(ClipData.newPlainText("canvas", text))
-            Toast.makeText(context, "画布 JSON 已复制", Toast.LENGTH_SHORT).show()
+            Toast.makeText(
+                context,
+                context.getString(R.string.canvas_tool_json_copied),
+                Toast.LENGTH_SHORT,
+            ).show()
         }
     }
 }
@@ -120,7 +128,9 @@ fun CanvasBoardContent(
     if (root == null || payloadJson.isEmpty()) {
         Box(modifier.padding(12.dp)) {
             Text(
-                text = if (content == null) "画布生成中…" else "画布数据为空",
+                text = stringResource(
+                    if (content == null) R.string.canvas_tool_generating else R.string.canvas_tool_empty
+                ),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f),
             )
@@ -160,15 +170,20 @@ fun CanvasBoardContent(
     }
 
     // JS 上报的是 CSS px；viewport 已固定 width=device-width 且不缩放，1 CSS px ≈ 1 dp。
-    val maxHeightDp = (LocalConfiguration.current.screenHeightDp * CANVAS_MAX_HEIGHT_RATIO)
-        .toInt()
-        .coerceAtLeast(CANVAS_MIN_HEIGHT_DP)
+    // Window size, not Configuration.screenHeightDp: in split-screen / freeform the configuration
+    // describes the display, while this WebView only gets the container.
+    val maxHeightDp = with(LocalDensity.current) {
+        (LocalWindowInfo.current.containerSize.height * CANVAS_MAX_HEIGHT_RATIO).toDp().value.toInt()
+    }.coerceAtLeast(CANVAS_MIN_HEIGHT_DP)
     val heightDp = if (heightPx > 0) {
         heightPx.coerceIn(CANVAS_MIN_HEIGHT_DP, maxHeightDp)
     } else {
         CANVAS_MIN_HEIGHT_DP
     }
 
+    // 滚动中不挂画布 WebView：创建 + 首帧渲染是这条列表里最贵的一类节点，占位高度沿用
+    // 同一个 Box（未上报时就是 CANVAS_MIN_HEIGHT_DP），停稳后再挂上。见 ChatScrollActivity.kt。
+    val heavySuspended = rememberHeavyContentSuspended()
     Box(
         modifier
             .fillMaxWidth()
@@ -176,15 +191,17 @@ fun CanvasBoardContent(
             .clip(RoundedCornerShape(10.dp))
             .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.12f))
     ) {
-        WebView(
-            state = state,
-            modifier = Modifier.fillMaxSize(),
-            onCreated = { webView ->
-                webView.setBackgroundColor(AndroidColor.TRANSPARENT)
-                webView.isVerticalScrollBarEnabled = false
-                webView.isHorizontalScrollBarEnabled = false
-            },
-        )
+        if (!heavySuspended) {
+            WebView(
+                state = state,
+                modifier = Modifier.fillMaxSize(),
+                onCreated = { webView ->
+                    webView.setBackgroundColor(AndroidColor.TRANSPARENT)
+                    webView.isVerticalScrollBarEnabled = false
+                    webView.isHorizontalScrollBarEnabled = false
+                },
+            )
+        }
     }
 }
 
@@ -194,7 +211,11 @@ object CanvasToolUI : ToolUIRenderer {
     @Composable
     override fun title(context: ToolUIContext): String {
         val name = (context.content as? JsonObject).canvasStr("title")
-        return if (name.isNullOrBlank()) "画布" else "画布 · $name"
+        return if (name.isNullOrBlank()) {
+            stringResource(R.string.canvas_tool_title)
+        } else {
+            stringResource(R.string.canvas_tool_title_named, name)
+        }
     }
 
     override fun hasSummary(context: ToolUIContext): Boolean = true

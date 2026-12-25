@@ -14,7 +14,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -70,7 +70,7 @@ fun WorkflowDynamicArgsRow(
 
 @Composable
 fun WorkflowSecretsCard(vm: WorkflowsViewModel) {
-    val names by vm.secretNames.collectAsState()
+    val names by vm.secretNames.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
     var showAdd by remember { mutableStateOf(false) }
 

@@ -69,10 +69,12 @@ import me.rerere.myagent.utils.cancelNotification
 import me.rerere.myagent.utils.sendNotification
 import me.rerere.myagent.R
 import me.rerere.myagent.data.ai.AssistantResolver
+import me.rerere.myagent.data.ai.AssistantContinuation
 import me.rerere.myagent.data.ai.AutomationRecorder
 import me.rerere.myagent.data.ai.tools.AppPlaybookFile
 import me.rerere.myagent.data.ai.tools.AppPlaybookRules
 import me.rerere.myagent.data.ai.GenerationChunk
+import me.rerere.myagent.data.ai.GenerationExitReason
 import me.rerere.myagent.data.ai.GenerationLoop
 import me.rerere.myagent.data.ai.ModelRouter
 import me.rerere.myagent.data.ai.ContextBudgetPlanner
@@ -89,6 +91,10 @@ import me.rerere.myagent.data.ai.tools.ToolActivationState
 import me.rerere.myagent.data.ai.tools.ToolCatalog
 import me.rerere.myagent.data.ai.tools.ToolCatalogEntry
 import me.rerere.myagent.data.ai.tools.ToolCatalogSource
+import me.rerere.myagent.data.ai.tools.ToolSurfaceComposer
+import me.rerere.myagent.data.ai.tools.PluginToolVisibility
+import me.rerere.myagent.plugin.PluginKvScope
+import me.rerere.myagent.plugin.pluginAdminTools
 import me.rerere.myagent.data.ai.tools.ToolSurfaceMode
 import me.rerere.myagent.data.ai.tools.buildToolCatalogTools
 import me.rerere.myagent.data.ai.tools.ChatToolFactory
@@ -96,7 +102,7 @@ import me.rerere.myagent.data.ai.tools.InvalidMcpServerNamesException
 import me.rerere.myagent.data.ai.tools.LocalTools
 import me.rerere.myagent.data.ai.tools.createSearchTools
 import me.rerere.myagent.data.ai.tools.createSkillTools
-import me.rerere.myagent.data.datastore.SkillGroupRules
+import me.rerere.myagent.data.ai.tools.assistantPreferredSkillCategories
 import me.rerere.myagent.data.ai.tools.CompactionToolResult
 import me.rerere.myagent.data.ai.tools.buildCompactionTools
 import me.rerere.myagent.data.ai.tools.createWorkspaceTools
@@ -266,9 +272,59 @@ internal fun resolveGenerationModel(
     settings: Settings,
     conversation: Conversation,
     overrideModelId: Uuid? = null,
+    // 同桌/群聊：本轮发言者的模型。null 时退回会话助手（老行为）。
+    speakerAssistantId: Uuid? = null,
 ): Model? =
     overrideModelId?.let { settings.findModelById(it) }
-        ?: settings.resolveChatModel(conversation.chatModelId, conversation.assistantId)
+        ?: settings.resolveChatModel(conversation.chatModelId, speakerAssistantId ?: conversation.assistantId)
+
+/**
+ * 同桌/群聊：把**本轮真正产出的** assistant 消息记到 [authorId] 名下。
+ *
+ * [messageIdsBefore] 是生成开始前的全部消息 id 快照；不在其中的消息就是这一轮新写的
+ * （新节点，或同一节点里的新版本）。只标这些，不能标「最后一条 assistant 消息」：
+ * 一轮失败/被取消、什么也没产出时，最后一条是**上一位**发言者的回复，标错了会把轮转指针
+ * 推到错误的人身上，历史也被改了作者。
+ *
+ * 工具循环里的中间 assistant 消息同样会中标，因为本轮新增的每一条都算这位说的。
+ */
+internal fun Conversation.markTurnAuthor(authorId: Uuid, messageIdsBefore: Set<Uuid>): Conversation {
+    var changed = false
+    val nodes = messageNodes.map { node ->
+        var nodeChanged = false
+        val messages = node.messages.map { message ->
+            if (message.role != MessageRole.ASSISTANT ||
+                message.id in messageIdsBefore ||
+                message.authorAssistantId == authorId
+            ) {
+                message
+            } else {
+                nodeChanged = true
+                message.copy(authorAssistantId = authorId)
+            }
+        }
+        if (!nodeChanged) node else {
+            changed = true
+            node.copy(messages = messages)
+        }
+    }
+    return if (changed) copy(messageNodes = nodes) else this
+}
+
+/** 生成开始前用于判定「本轮新增」的消息 id 集合。 */
+internal fun Conversation.messageIdsSnapshot(): Set<Uuid> =
+    messageNodes.flatMapTo(HashSet()) { node -> node.messages.map { it.id } }
+
+/**
+ * 编辑消息后「重算后续」的生成模式。
+ *
+ * 被保留的末尾消息是 assistant（用户手改过的那条）→ 这轮是**续写**：模型接着这条已定稿的
+ * 回复往下写，产出必须是新的 assistant 消息（新节点），被改的正文一个字节都不能被合并覆盖。
+ * 末尾是用户消息 → 普通新一轮（模型正常回答这位用户）。纯函数，便于单测锁住两种语义。
+ */
+internal fun continuationAfterEditedMessage(keptMessage: UIMessage?): AssistantContinuation =
+    if (keptMessage?.role == MessageRole.ASSISTANT) AssistantContinuation.ContinueEditedAssistant
+    else AssistantContinuation.None
 
 /** Message for the compression failure thrown when [resolveCompressionModel] finds nothing
  *  usable, naming the setting so the resulting error card is actionable. */
@@ -467,9 +523,24 @@ class ChatService(
     private val workspaceRepository: WorkspaceRepository,
     private val vmRepository: me.rerere.myagent.data.repository.VmRepository,
     private val folderRepository: FolderRepository,
+    private val agentRunRepository: me.rerere.myagent.data.agentrun.AgentRunRepository,
+    // The plugin kernel extends the surface at runtime from GenerationLoop, not from here, but
+    // its tool count is part of the request this class sizes — see the AUTO threshold.
+    private val pluginRegistry: me.rerere.myagent.plugin.PluginRegistry,
+    private val json: kotlinx.serialization.json.Json,
 ) {
     // workspace 系统提示注入 (依赖 workspaceRepository, 故在类内构造)
     private val workspaceReminderTransformer = WorkspaceReminderTransformer(workspaceRepository, vmRepository)
+
+    /**
+     * 技能笔记「升级为技能」的接缝：笔记工具只负责判定证据与生成 SKILL.md，
+     * 真正落盘走 SkillManager（自带 .user-modified 标记与原子写）。
+     */
+    private val noteSkillPromoter: suspend (String, String) -> Result<String> = { name, content ->
+        runCatching { skillManager.saveSkill(name, content) }
+            .mapCatching { it ?: error("saveSkill returned null for '$name'") }
+            .map { name }
+    }
 
     // 统一会话管理
     private val sessions = ConcurrentHashMap<Uuid, ConversationSession>()
@@ -623,10 +694,15 @@ class ChatService(
         // bad-parent-assistant-id、assistant_config 组报 no-assistant。而这两个恰恰
         // 只能经 catalog 激活进入工具面（不在 ALWAYS_DIRECT 里），所以之前必然全挂。
         context: me.rerere.myagent.data.ai.tools.ToolInvocationContext,
+        // 逐工具黑名单与工作区必须跟直接面用同一份：目录条目也被 tool_open 注入并真的执行，
+        // 少了 disabledToolNames 就等于「渐进目录模式下用户关掉的工具照旧能用」。
+        assistant: Assistant,
     ): List<ToolCatalogEntry> = runCatching {
         localTools.getTools(
             options = listOf(option),
             invocationContext = context,
+            disabledToolNames = assistant.disabledLocalTools,
+            workspaceId = assistant.workspaceId?.toString(),
         ).map { tool ->
             val firstLine = tool.description
                 .lineSequence()
@@ -661,6 +737,176 @@ class ChatService(
             return "[untrusted] External MCP tool with no description."
         }
         return "[untrusted] " + firstLine.take(TOOL_CATALOG_MAX_SUMMARY_CHARS)
+    }
+
+    /**
+     * The catalogue half of a tool surface: `tool_search` / `tool_open` / `tool_close` plus the
+     * schemas already activated in this conversation.
+     *
+     * One function rather than an inline block so the catalogue half of the surface has a name
+     * and one owner; the turn assembly is already a deep `buildList`. (The rerun path,
+     * [buildToolsForRerun], deliberately stays on the full direct list: it only *looks up* a
+     * tool to re-execute and never sends schemas to a model, so a catalogued name there would
+     * make "re-run this tool call" fail for tools the model had opened.)
+     *
+     * Both sources land in ONE catalog so the model has a single discovery surface:
+     *  - MCP schemas are expensive by nature (one entry per remote tool, all opaque to us);
+     *  - local groups outside [me.rerere.myagent.data.ai.tools.LocalToolGroupPolicy.ALWAYS_DIRECT]
+     *    are searchable rather than serialized — a real device enabled 61 groups / 196 tools, and
+     *    that fixed prefix was starving the conversation;
+     *  - runtime plugin tools and the always-on plugin authoring tools are capabilities the model
+     *    should be able to *find*, not a fixed schema tax on every request.
+     *
+     * [requiredNames] is the frozen allow-list of a narrowed sub-agent conversation, if any. Its
+     * names may well live inside this catalog, so they are activated before the surface is
+     * materialized — otherwise the allow-list would intersect an empty direct list and the child
+     * would run tool-less.
+     */
+    private fun buildCatalogSurface(
+        cataloguedGroups: List<me.rerere.myagent.data.ai.tools.LocalToolOption>,
+        mcpTools: List<Triple<Uuid, String, me.rerere.myagent.data.ai.mcp.McpTool>>,
+        pluginTools: List<Tool>,
+        pluginAdminTools: List<Tool>,
+        requiredNames: Collection<String>?,
+        invocationContext: me.rerere.myagent.data.ai.tools.ToolInvocationContext,
+        assistant: Assistant,
+        conversationId: Uuid,
+    ): CatalogSurface {
+        val catalogEntries = buildList {
+            addAll(
+                cataloguedGroups.flatMap { option ->
+                    localCatalogEntries(option, invocationContext, assistant)
+                }
+            )
+            addAll(mcpTools.map { (serverId, serverName, tool) ->
+                ToolCatalogEntry(
+                    name = me.rerere.myagent.data.ai.mcp.buildMcpToolName(
+                        serverId = serverId,
+                        serverName = serverName,
+                        toolName = tool.name,
+                    ),
+                    summary = mcpCatalogSummary(tool),
+                    source = ToolCatalogSource.MCP,
+                    tool = buildMcpTool(serverId, serverName, tool),
+                )
+            })
+            // Plugin entries come last: the catalog's name dedupe keeps the first occurrence,
+            // so a plugin can never shadow a built-in or an MCP name (same rule the registry
+            // applies to its own surface).
+            addAll(pluginTools.map { tool -> pluginCatalogEntry(tool, "[plugin]") })
+            addAll(pluginAdminTools.map { tool -> pluginCatalogEntry(tool, "[plugin-admin]") })
+        }
+        // `side_review` / `web_fetch` / `web_extract` are added by LocalTools.getTools
+        // unconditionally, so every catalogued group's localCatalogEntries(...) emits them
+        // again. [ToolCatalog] collapses duplicate names to their first entry — the same rule
+        // that keeps a plugin from shadowing a built-in — so the list is passed in precedence
+        // order (local → MCP → plugin) and needs no dedupe here.
+        val catalog = ToolCatalog(entries = catalogEntries)
+        val activation = toolActivationFor(conversationId)
+        // Drop names whose tool disappeared since the last turn so a stale activation can never
+        // attempt to inject a schema that no longer exists (which would 400 the request).
+        activation.retain(catalog.entries.mapTo(mutableSetOf()) { it.name })
+        // A narrowed sub-agent names its capabilities, and those names usually live in the
+        // catalog. Activate them before materializing so the frozen allow-list below keeps a
+        // real schema for each instead of intersecting an empty direct list.
+        if (!requiredNames.isNullOrEmpty()) {
+            activation.activateRequired(catalog, requiredNames)
+        }
+        // Names actually materialized from the plugin half. The caller subtracts exactly these
+        // from the host-tool pool: a plugin tool must not be callable by another plugin, while
+        // a same-named built-in must stay callable (the catalog's first-wins dedupe already
+        // made the built-in the entry, so only true plugin entries land in this set).
+        val materializedPluginNames = activation.active()
+            .filterTo(mutableSetOf()) { name -> catalog.entry(name)?.source == ToolCatalogSource.PLUGIN }
+        return CatalogSurface(
+            tools = buildList {
+                addAll(buildToolCatalogTools(catalog = catalog, activation = activation))
+                activation.active().forEach { activeName ->
+                    catalog.entry(activeName)?.let { entry -> add(entry.tool) }
+                }
+            },
+            pluginNames = materializedPluginNames,
+        )
+    }
+
+    /**
+     * A catalogued surface plus the plugin names it materialized.
+     *
+     * [pluginNames] is not "every plugin tool in the catalog" — it is the subset that actually
+     * shipped a schema this turn. [ToolSurfaceComposer] subtracts exactly that subset from the
+     * host-tool pool, so a same-named built-in stays callable through `ctx.tool(...)`.
+     */
+    private data class CatalogSurface(val tools: List<Tool>, val pluginNames: Set<String>)
+
+    /** Runtime plugin tools plus the always-on authoring tools, for one turn. */
+    private class PluginToolSurface(runtime: List<Tool>, admin: List<Tool>) {
+        val runtime: List<Tool> = runtime
+        val admin: List<Tool> = admin
+        /** Every plugin tool this turn can offer; used for the AUTO threshold and direct mode. */
+        val all: List<Tool> = runtime + admin
+    }
+
+    /**
+     * Plugin tools belong to the surface assembly now, not to [GenerationLoop].
+     *
+     * They were appended after the caller's list because (a) they must stay out of the
+     * host-tool pool (otherwise a plugin could call another plugin) and (b) a catalogued turn
+     * had no way to describe them. Both are solved without a second assembly site:
+     * [ToolSurfaceComposer] carries the built-in list as the host pool, and a catalogued turn
+     * turns these tools into catalog entries.
+     *
+     * Two filters apply, in this order:
+     *  - [PluginToolVisibility] keeps a mode-specific plugin (the `trpg_*` set) out of everyday
+     *    conversations;
+     *  - the assistant's per-tool deny list applies here too, so a disabled name is disabled for
+     *    the model as well as for local tools.
+     *
+     * Failures are logged and degrade to "no plugin tools this turn": a broken plugin must never
+     * take the whole turn down, and the authoring tools stay usable so the model can repair it.
+     */
+    private suspend fun pluginToolSurface(assistant: Assistant): PluginToolSurface {
+        val runtime = runCatching {
+            PluginToolVisibility
+                .forAssistant(
+                    pluginRegistry.tools(PluginKvScope.assistant(assistant.id)),
+                    assistant,
+                )
+                .filterNot { it.name in assistant.disabledLocalTools }
+        }.getOrElse { t ->
+            Log.w(TAG, "plugin tools unavailable this turn; surface continues without them", t)
+            emptyList()
+        }
+        val admin = runCatching {
+            pluginAdminTools(registry = pluginRegistry, store = pluginRegistry.store, json = json)
+        }.getOrElse { t ->
+            Log.w(TAG, "plugin authoring tools unavailable this turn", t)
+            emptyList()
+        }
+        return PluginToolSurface(runtime = runtime, admin = admin)
+    }
+
+    /**
+     * Catalog entry for a plugin tool: provenance + the first meaningful line of its own
+     * description, so `tool_search` hits read like every other source.
+     */
+    private fun pluginCatalogEntry(tool: Tool, label: String): ToolCatalogEntry = ToolCatalogEntry(
+        name = tool.name,
+        summary = pluginCatalogSummary(tool, label),
+        source = ToolCatalogSource.PLUGIN,
+        tool = tool,
+    )
+
+    private fun pluginCatalogSummary(tool: Tool, label: String): String {
+        val firstLine = tool.description
+            .lineSequence()
+            .firstOrNull { it.isNotBlank() }
+            .orEmpty()
+            .trim()
+        val body = firstLine.ifEmpty { "Runtime plugin tool." }
+        // The registry already stamps "[plugin:<id>]" onto its own descriptions; only the
+        // authoring tools (built here, not by the registry) need a label added.
+        val prefix = if (body.startsWith("[plugin")) "" else "$label "
+        return (prefix + body).take(TOOL_CATALOG_MAX_SUMMARY_CHARS)
     }
 
 
@@ -758,6 +1004,25 @@ class ChatService(
 
     fun clearAllErrors() {
         _errors.value = emptyList()
+    }
+
+    /**
+     * A one-shot, UI-only note about how the last turn ended (step budget / wall clock / loop
+     * guard). Deliberately NOT a [ChatError] (nothing failed) and deliberately NOT a synthetic
+     * message: a message would be written into the conversation JSON and replayed to the model on
+     * every later turn, turning a client-side fact into permanent context noise.
+     */
+    data class TurnNotice(
+        val id: Uuid = Uuid.random(),
+        val conversationId: Uuid,
+        val text: String,
+    )
+
+    private val _turnNotices = MutableStateFlow<List<TurnNotice>>(emptyList())
+    val turnNotices: StateFlow<List<TurnNotice>> = _turnNotices.asStateFlow()
+
+    fun dismissTurnNotice(id: Uuid) {
+        _turnNotices.update { list -> list.filter { it.id != id } }
     }
 
     // 生成完成流
@@ -1082,11 +1347,37 @@ class ChatService(
 
     fun sendMessage(conversationId: Uuid, content: List<UIMessagePart>, answer: Boolean = true) {
         if (content.isEmptyInputMessage()) return
+        notifyConversationAnswered(conversationId)
         val session = getOrCreateSession(conversationId)
         synchronized(session) {
             if (session.messageQueue.state.value.messages.isEmpty()) session.messageQueue.resume()
             session.messageQueue.enqueue(content, answer)
             dispatchNextQueuedMessage(conversationId)
+        }
+    }
+
+    /**
+     * 这个会话刚被答复：把停在 `awaiting_answer` 的自主运行收尾，并把 cron 的领域表
+     * （`scheduled_job_runs`）同步成真实结果。
+     *
+     * 两条回答路径都必须走这里 —— [sendMessage]（自由回复）和
+     * [handleToolApproval] 的 `answer` 分支（应用内提问卡片 / Telegram clarify 的回答）。
+     * 只挂在 [sendMessage] 上时，卡片回答根本进不来：ledger 和领域行会永远停在「等你的回答」。
+     *
+     * 领域同步的理由：[scheduled_job_runs] 是 cron 的权威表。它停在 `awaiting_answer` 时，
+     * 运行历史是错的、`runs_so_far` 不前进，而 `max_runs` 是按 `countSuccessful()` 判定的 ——
+     * 于是这种任务会一直触发下去，永远到不了上限。
+     *
+     * 最佳努力、后台执行：ledger 与领域同步都不是用户消息的阻塞条件。
+     */
+    private fun notifyConversationAnswered(conversationId: Uuid) {
+        appScope.launch {
+            val closed = runCatching {
+                agentRunRepository.resolveAwaitingAnswer(conversationId.toString())
+            }.getOrDefault(emptyList())
+            if (closed.isEmpty()) return@launch
+            runCatching { CronAnswerSync.onConversationAnswered(conversationId, closed) }
+                .onFailure { Log.w(TAG, "Answered-run cron sync failed for $conversationId", it) }
         }
     }
 
@@ -1246,6 +1537,15 @@ class ChatService(
                 // Voice owns playback, including when its observer has already left the page.
                 // The ordinary autoplay collector must not read a late voice reply again.
                 if (queued.reply == null) _generationDoneFlow.emit(conversationId)
+            } catch (e: OutOfMemoryError) {
+                // 内存溢出是 Error 不是 Exception，下面的 catch (Exception) 接不住：
+                // 不处理的话队列不会暂停、界面也没有任何提示，这条消息就这么丢了。
+                queued.reply?.completeExceptionally(e)
+                e.printStackTrace()
+                session.messageQueue.pause()
+                addError(e, conversationId, title = context.getString(R.string.error_title_send_message))
+                Logging.log(TAG, "sendQueuedMessage: OutOfMemoryError: ${e.message}")
+                Log.e(TAG, "sendQueuedMessage: OutOfMemoryError", e)
             } catch (e: Exception) {
                 queued.reply?.completeExceptionally(e)
                 e.printStackTrace()
@@ -1463,6 +1763,74 @@ class ChatService(
         session.setJob(job)
     }
 
+    /**
+     * Re-run every turn AFTER the edited message, keeping the edit itself.
+     *
+     * [regenerateAtMessage] on an ASSISTANT message re-runs that message, which would overwrite
+     * the text the user just hand-edited. This keeps the edit and drops only what came after it —
+     * the "I corrected the model's earlier answer, now redo the rest" case. Dropping the tail is
+     * destructive, so callers must confirm first; nothing here asks on its own.
+     */
+    fun regenerateAfterMessage(
+        conversationId: Uuid,
+        messageId: Uuid,
+    ) = synchronized(getOrCreateSession(conversationId)) {
+        val session = getOrCreateSession(conversationId)
+        val previousJob = session.getJob()
+
+        val releaseForegroundWork = foregroundWorkTracker.acquire()
+        val job = appScope.launch {
+            try {
+                awaitForegroundWorkReady()
+                previousJob?.join()
+                val conversation = session.state.value
+
+                // Same not-found guard as regenerateAtMessage: a node that vanished between the
+                // dialog and here must not turn into subList(0, 0) and wipe the conversation.
+                val indexAt = conversation.messageNodes.indexOfFirst { node ->
+                    node.messages.any { it.id == messageId }
+                }
+                if (indexAt < 0) {
+                    Log.w(TAG, "regenerateAfterMessage: message $messageId not in conversation; skipping")
+                    return@launch
+                }
+
+                val keptNodes = conversation.messageNodes.subList(0, indexAt + 1)
+                // 末尾那条是用户刚改过的 assistant 回复时，这轮是「接着它往下写」：产出必须是
+                // 新的一条 assistant 消息，并且不能用「网络中断了请续写」那句话（见
+                // GenerationLoop.AssistantContinuation）。用户消息结尾时仍是普通新一轮。
+                val keptNode = keptNodes.last()
+                val continuation = continuationAfterEditedMessage(
+                    keptNode.messages.getOrNull(keptNode.selectIndex)
+                )
+                // Everything after the edit is about to be regenerated from a history that no
+                // longer contains it, so a compaction that summarised the dropped tail must go.
+                clearCompactionIfPrefixChanged(
+                    conversationId,
+                    before = conversation.messageNodes,
+                    after = keptNodes,
+                    reason = "regenerate after edited message",
+                )
+                saveConversation(conversationId, conversation.copy(messageNodes = keptNodes))
+                handleMessageComplete(
+                    conversationId = conversationId,
+                    messageRange = 0..indexAt,
+                    continueEditedAssistant = continuation == AssistantContinuation.ContinueEditedAssistant,
+                )
+                _generationDoneFlow.emit(conversationId)
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                session.messageQueue.pause()
+                addError(e, conversationId, title = context.getString(R.string.error_title_regenerate_message))
+            } finally {
+                releaseForegroundWork()
+            }
+        }
+
+        auxJobs.cancelAll(conversationId)
+        session.setJob(job)
+    }
+
     // ---- 处理工具调用审批 ----
 
     /** Scope of an "approve" decision. Once = this single tool call only. ChatScope =
@@ -1479,9 +1847,16 @@ class ChatService(
         answer: String? = null,
         scope: ApprovalScope = ApprovalScope.Once,
         toolName: String? = null,
+        /** Fingerprint of the args the user is approving; null asks this method to look it up. */
+        argsFingerprint: String? = null,
     ) {
         val session = getOrCreateSession(conversationId)
         val convMutex = mutexFor(conversationId)
+
+        // 回答 ask_user 卡片等价于「被问到的那一轮已经继续了」：关掉 ledger 的 awaiting_answer，
+        // 并把 cron 领域行同步成真实结果。应用内卡片和 Telegram 的回答都走这个方法，不经过
+        // sendMessage —— 只挂在 sendMessage 上会让这条主路径永远停在「等你的回答」。
+        if (answer != null) notifyConversationAnswered(conversationId)
 
         // Snapshot the prior generation job BEFORE the appScope.launch below replaces it
         // via setJob. session.setJob runs synchronously after launch returns; the launched
@@ -1496,11 +1871,22 @@ class ChatService(
         // Commit the "allow for this chat" grant on a NonCancellable scope BEFORE the
         // cancellable mutation block: a rapid second tap would otherwise cancel the first job
         // and silently drop the in-memory grant while the user believes they granted it.
+        // The grant is keyed by the approved call's fingerprint, so an unrelated later call
+        // of the same tool does not inherit it. When the in-memory session has not been
+        // hydrated yet (post-restart resume), fall back to the name-level grant — the same
+        // semantics this code had before fingerprints existed.
         if (approved && toolName != null && scope == ApprovalScope.ChatScope) {
+            val fingerprint = argsFingerprint ?: runCatching {
+                findToolCallPart(session.state.value, toolCallId)
+                    ?.let { part ->
+                        me.rerere.myagent.data.ai.tools.ToolApprovalScope
+                            .fingerprint(part.toolName, part.inputAsJson())
+                    }
+            }.getOrNull().orEmpty()
             appScope.launch(NonCancellable) {
                 runCatching {
                     me.rerere.myagent.data.ai.tools
-                        .ToolApprovalAllowList.grantForChat(conversationId, toolName)
+                        .ToolApprovalAllowList.grantForChat(conversationId, toolName, fingerprint)
                 }.onFailure { Log.w(TAG, "approval grant write failed", it) }
             }
         }
@@ -1767,22 +2153,27 @@ class ChatService(
         // regenerate sees the surface the first pass had. Off unless enabled AND configured.
         addAll(createColdMemoryToolsIfConfigured(surfaceAssistant))
         // 记忆引擎 v1（P2）：四层记忆检索三工具（与 ChatToolFactory.createTools 同一 surface）。
-        addAll(memoryEngine.toolsFor(surfaceAssistant))
-        val effectiveSkills = SkillGroupRules.effectiveEnabledSkills(
-            enabledSkills = surfaceAssistant.enabledSkills,
-            groups = settings.skillGroups,
-            assistantId = surfaceAssistant.id.toString(),
-        )
-        if (effectiveSkills.isNotEmpty()) {
-            addAll(
-                createSkillTools(
-                    enabledSkills = effectiveSkills,
-                    allSkills = skillManager.listSkills(),
-                    skillManager = skillManager,
-                    disabledSkills = SkillGroupRules.disabledSkillNames(settings.skillGroups),
-                )
+        memoryEngine.setEmbeddingConfig(settings.embeddingModelFile, settings.embeddingEnabled)
+        addAll(memoryEngine.toolsFor(surfaceAssistant, noteSkillPromoter))
+        // Plugin tools are real capabilities, and a re-run must be able to re-execute one even
+        // when the original turn was catalogued. This list is only searched by name (it never
+        // reaches a model), so shipping them here costs nothing; the freeze below still narrows
+        // a sub-agent to its allow-list.
+        addAll(pluginToolSurface(surfaceAssistant).all)
+        // Progressive skill surface: every skill is callable, no enable set. The assistant's
+        // tags only decide which categories are pinned into the per-turn index.
+        addAll(
+            createSkillTools(
+                allSkills = skillManager.listSkills(),
+                skillManager = skillManager,
+                preferredCategories = assistantPreferredSkillCategories(
+                    surfaceAssistant,
+                    settings.assistantTags,
+                ),
+                skillWriter = { name, path, content -> skillManager.writeSkillFile(name, path, content) },
+                categoryWriter = { name, category -> skillManager.setSkillCategory(name, category) },
             )
-        }
+        )
         // P2-04 — an inherited child (surfaceAssistant === assistant) keeps the global
         // current-assistant MCP resolution it has always used; only an explicitly surfaced child
         // resolves MCP against its own assistant.
@@ -1826,6 +2217,10 @@ class ChatService(
         // (routed) model continues from the partial assistant text left by the
         // failed generation, instead of starting over.
         continuationFromPartial: Boolean = false,
+        // 用户手改了上一条 assistant 回复、要求「重算后续」：请求要接着这条已定稿的回复往下写，
+        // 产出的内容必须是**新** assistant 消息（新节点）。与 continuationFromPartial 分开，
+        // 因为两者对模型的说法和落点都不同（见 GenerationLoop.AssistantContinuation）。
+        continueEditedAssistant: Boolean = false,
     ) {
         // A generation is one "turn" for read_window_tree's snapshot: within it a re-read can be
         // answered with "unchanged" or a delta, but a diff never spans two turns — so a model
@@ -1837,12 +2232,26 @@ class ChatService(
         // this generation was queued (multi-assistant crosstalk). Everything downstream
         // (model, memories, tools, sender name) keys off this resolved assistant.
         val initialConversation = getConversationFlow(conversationId).value
-        val assistant = AssistantResolver.forConversation(
+        // 同桌/群聊：生成开始前的消息 id 快照。只有不在其中的 assistant 消息才是这一轮新写的，
+        // finally 里的作者标记只认这些（见 markTurnAuthor）。
+        val messageIdsBeforeTurn = initialConversation.messageIdsSnapshot()
+        // 同桌/群聊：先按「@指定 → 轮转」选出本轮发言者，再回落原来的会话助手。
+        // participantIds 为空时 participants 只有一个元素，speakerFor 直接返回它，行为不变。
+        val groupMembers = GroupChatCoordinator.participants(initialConversation, settings.assistants)
+        val assistant = GroupChatCoordinator.speakerFor(
+            conversation = initialConversation,
+            assistants = settings.assistants,
+            prompt = initialConversation.currentMessages
+                .lastOrNull { it.role == MessageRole.USER }
+                ?.toText(),
+        ) ?: AssistantResolver.forConversation(
             assistants = settings.assistants,
             conversationAssistantId = initialConversation.assistantId,
             currentAssistantId = settings.assistantId,
         ).assistant
-        val model = resolveGenerationModel(settings, initialConversation, overrideModelId)
+        // 同桌说明按轮计算，不进任何全局 registry（Telegram 的自定义 addendum 仍归它自己）。
+        val groupAddendum = GroupChatCoordinator.addendum(assistant, groupMembers)
+        val model = resolveGenerationModel(settings, initialConversation, overrideModelId, assistant.id)
             ?: throw IllegalStateException(
                 "No chat model selected. Pick one in Settings → Default models, or send /model in Telegram."
             )
@@ -1871,6 +2280,11 @@ class ChatService(
             model.displayName
         }
         val useExternalWebSearch = shouldUseExternalWebSearch(assistant, model)
+
+        // Set by GenerationChunk.TurnEnded when the tool loop stopped on a budget (steps / wall
+        // clock / loop guard). Surfaced after the turn as a dismissible notice, never as a
+        // message and never as a ChatError.
+        var turnExitReason: GenerationExitReason? = null
 
         val generationResult = runCatching {
             // reset suggestions
@@ -1961,7 +2375,21 @@ class ChatService(
                     val newText = lastMsg?.parts
                         ?.filterIsInstance<UIMessagePart.Text>()
                         ?.joinToString("\n") { it.text } ?: ""
-                    if (lastMsg?.role == MessageRole.USER && TaskBoundary.looksLikeNewTask(newText)) {
+                    // 续跑轮数：自最后一次「新任务提示词」以来的连续短回复数（含当前这条）。
+                    // 超过 CONTINUATION_FOLD_MAX_ROUNDS 后，折叠不再要求新任务提示词——
+                    // 见 TaskBoundary 里那段说明（79 轮跑团从不折叠的实测）。
+                    val continuationRounds = msgs.asReversed()
+                        .asSequence()
+                        .filter { it.role == MessageRole.USER && !it.isSynthetic }
+                        .map { u ->
+                            u.parts.filterIsInstance<UIMessagePart.Text>()
+                                .joinToString("\n") { it.text }
+                        }
+                        .takeWhile { !TaskBoundary.looksLikeNewTask(it) }
+                        .count()
+                    val foldEligible = TaskBoundary.looksLikeNewTask(newText) ||
+                        continuationRounds >= TaskBoundary.CONTINUATION_FOLD_MAX_ROUNDS
+                    if (lastMsg?.role == MessageRole.USER && foldEligible) {
                         val priorUsers = msgs.mapNotNull { m ->
                             if (m.role == MessageRole.USER && !m.isSynthetic) {
                                 m.parts.filterIsInstance<UIMessagePart.Text>()
@@ -1981,6 +2409,7 @@ class ChatService(
                             lastReply = lastReply,
                             newTaskPrompt = newText,
                             priorTokensEstimate = estimate,
+                            continuationRounds = continuationRounds,
                         )
                         if (fold.shouldFold) {
                             // 折叠范围：除最后一条新任务消息外的全部
@@ -1998,74 +2427,126 @@ class ChatService(
             // 在同一条消息内立即生效（旧行为要等下一条用户消息，因为工具面只在
             // handleMessageComplete 构建一次）。每步重算会多花一点 CPU，换来的是
             // 「激活即可用」，不再需要一轮对话的空转。
-            val buildSurfaceTools: suspend () -> List<Tool> = {
-                buildList {
-                    // Synchronise the live dispatch profile before tool resolution so
-                    // subagent_dispatch is registered when the profile != NEVER.
-                    // generateText was the missing third call site (fast-path and
-                    // buildToolsForRerun already do this).
-                    me.rerere.myagent.subagent.SubAgentDispatchProfileRules
-                        .setLiveDispatchProfile(settings.subAgentDispatchProfile)
-                    // P2-04 — the child's own tool surface when this conversation is a sub-agent
-                    // run that has one; otherwise this is the resolved assistant itself.
-                    val surfaceAssistant = me.rerere.myagent.subagent.SubAgentSurface
-                        .assistantFor(conversationId) ?: assistant
+            // One pass produces both halves of the turn's tools: the model-facing surface and
+            // the host-tool pool (`ctx.tool(...)`). They differ only by plugin tools, and that
+            // difference is the constraint that keeps plugin→plugin recursion impossible.
+            val buildToolSurface: suspend () -> ToolSurfaceComposer.Surface = {
+                // Synchronise the live dispatch profile before tool resolution so
+                // subagent_dispatch is registered when the profile != NEVER.
+                // generateText was the missing third call site (fast-path and
+                // buildToolsForRerun already do this).
+                me.rerere.myagent.subagent.SubAgentDispatchProfileRules
+                    .setLiveDispatchProfile(settings.subAgentDispatchProfile)
+                // P2-04 — the child's own tool surface when this conversation is a sub-agent run
+                // that has one; otherwise this is the resolved assistant itself.
+                val surfaceAssistant = me.rerere.myagent.subagent.SubAgentSurface
+                    .assistantFor(conversationId) ?: assistant
+                // A narrowed sub-agent's allow-list. When the turn is catalogued those names
+                // usually live inside the catalog, so buildCatalogSurface activates them.
+                val frozenRequested = me.rerere.myagent.subagent.SubAgentSurface
+                    .frozenFor(conversationId)?.requested
+                // Plugin tools are part of this assembly (they used to be appended by
+                // GenerationLoop, which made them invisible to tool_search). They must stay out
+                // of the host-tool pool — that is why the built-in list is carried separately —
+                // and their real count belongs in the AUTO threshold, or a 20-tool local surface
+                // plus a dozen plugin schemas would stay "direct" while 32 schemas ship per turn.
+                val pluginSurface = pluginToolSurface(surfaceAssistant)
+                // The caller context tells context-aware tools (subagent_dispatch recursion
+                // guard, workflow_create authoring-id) who is calling. isHeadless is read from
+                // HeadlessConversations — true iff this is a cron / sub-agent / workflow /
+                // external-automation flow.
+                //
+                // 2026-11-07: 提到变量，catalog 条目构建也要用同一个真实 context（见 localCatalogEntries）。
+                val surfaceContext = ToolSurfaceResolver.chatContext(
+                    assistant = surfaceAssistant,
+                    conversationId = conversationId,
+                    model = model,
+                    isHeadless = me.rerere.myagent.data.ai.tools.HeadlessConversations
+                        .isHeadless(conversationId),
+                    appPlaybook = coldMemoryPlaybookReader(surfaceAssistant),
+                )
+                // P2-04 — an inherited child (surfaceAssistant === assistant) keeps the global
+                // current-assistant MCP resolution; an explicitly surfaced child resolves MCP
+                // against its own assistant.
+                //
+                // Resolved BEFORE the local surface because the AUTO threshold counts both
+                // sources: a small local surface plus fifty MCP tools still needs the catalogue.
+                val allMcpTools = run {
+                    val raw = if (surfaceAssistant === assistant) {
+                        mcpManager.getAllAvailableTools()
+                    } else {
+                        mcpManager.getAllAvailableTools(surfaceAssistant)
+                    }
+                    // Upstream name validation: a server name that isn't pure English+digits
+                    // would produce an invalid `mcp__<name>__tool` surface, so surface it as an
+                    // error rather than emit a tool the model can't address.
+                    // 2026-11-07: 原实现在 buildList 的 inline lambda 里用 `return` 中止整条消息；
+                    // 提取成 suspend lambda 后不允许非局部返回，改为跳过 MCP 工具继续构建本地工具
+                    // ——一个 MCP 配置错误不该让整个对话失败。
+                    val invalidNames = raw
+                        .map { it.second }
+                        .distinct()
+                        .filter { name -> name.isEmpty() || !name.all { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' } }
+                    if (invalidNames.isNotEmpty()) {
+                        addError(
+                            error = IllegalStateException(
+                                context.getString(
+                                    R.string.error_mcp_invalid_server_name,
+                                    invalidNames.joinToString(", ")
+                                )
+                            ),
+                            conversationId = conversationId,
+                        )
+                        emptyList()
+                    } else {
+                        raw
+                    }
+                }
+                // Tool surface decision (direct vs catalogue) lives in
+                // ToolSurfaceResolver.resolveSmart; only the always-direct groups keep a schema,
+                // and the rest are folded into the catalog further down alongside the MCP and
+                // plugin entries, so every source shares one search/open surface instead of
+                // three different mental models.
+                //
+                // The count is the REAL per-request schema cost: local + MCP + every plugin tool
+                // (runtime and authoring). Counting only the local half under-reported exactly
+                // the installations that need a catalog.
+                val localSurface = ToolSurfaceResolver.resolveSmart(
+                    localTools = localTools,
+                    assistant = surfaceAssistant,
+                    context = surfaceContext,
+                    extraToolCount = allMcpTools.size + pluginSurface.all.size,
+                )
+                // Filled by the catalogue branch below; null on a direct surface.
+                var catalogSurface: CatalogSurface? = null
+                val builtinTools: List<Tool> = buildList {
                     if (useExternalWebSearch) {
                         addAll(createSearchTools(settings))
                     }
-                    // The caller context tells context-aware tools (subagent_dispatch
-                    // recursion guard, workflow_create authoring-id) who is calling.
-                    // isHeadless is read from HeadlessConversations — true iff this is a
-                    // cron / sub-agent / workflow / external-automation flow.
-                    //
-                    // In PROGRESSIVE_CATALOG mode only the always-direct groups keep a schema;
-                    // the rest are collected here and folded into the catalog further down
-                    // alongside the MCP entries, so local and remote tools share one
-                    // search/open surface instead of two different mental models.
-                    val localCatalogGroups = mutableListOf<me.rerere.myagent.data.ai.tools.LocalToolOption>()
-                    // 2026-11-07: 提到变量，catalog 条目构建也要用同一个真实 context（见 localCatalogEntries）。
-                    val surfaceContext = ToolSurfaceResolver.chatContext(
-                                assistant = surfaceAssistant,
-                                conversationId = conversationId,
-                                model = model,
-                                isHeadless = me.rerere.myagent.data.ai.tools.HeadlessConversations
-                                    .isHeadless(conversationId),
-                        appPlaybook = coldMemoryPlaybookReader(surfaceAssistant),
-                    )
-                    addAll(
-                        ToolSurfaceResolver.resolvePartitioned(
-                            localTools = localTools,
-                            assistant = surfaceAssistant,
-                            context = surfaceContext,
-                            catalogued = if (
-                                surfaceAssistant.toolSurfaceMode == ToolSurfaceMode.PROGRESSIVE_CATALOG
-                            ) {
-                                { groups -> localCatalogGroups.addAll(groups) }
-                            } else {
-                                null
-                            },
-                        )
-                    )
+                    addAll(localSurface.tools)
                     addAll(createWorkspaceToolsIfReady(surfaceAssistant.workspaceId?.toString(), conversation.workspaceCwd))
                     // T-06 / (7) - cold memory, mirroring the regenerate path above.
                     addAll(createColdMemoryToolsIfConfigured(surfaceAssistant))
                     // 记忆引擎 v1（P2）：四层记忆检索三工具（regenerate 路径同一 surface）。
-                    addAll(memoryEngine.toolsFor(surfaceAssistant))
-                    val effectiveSkills = SkillGroupRules.effectiveEnabledSkills(
-                        enabledSkills = surfaceAssistant.enabledSkills,
-                        groups = settings.skillGroups,
-                        assistantId = surfaceAssistant.id.toString(),
-                    )
-                    if (effectiveSkills.isNotEmpty()) {
-                        addAll(
-                            createSkillTools(
-                                enabledSkills = effectiveSkills,
-                                allSkills = skillManager.listSkills(),
-                                skillManager = skillManager,
-                                disabledSkills = SkillGroupRules.disabledSkillNames(settings.skillGroups),
-                            )
+                    memoryEngine.setEmbeddingConfig(settings.embeddingModelFile, settings.embeddingEnabled)
+        addAll(memoryEngine.toolsFor(surfaceAssistant, noteSkillPromoter))
+                    // Progressive skill surface — same assembly as the rebuild path above.
+                    addAll(
+                        createSkillTools(
+                            allSkills = skillManager.listSkills(),
+                            skillManager = skillManager,
+                            preferredCategories = assistantPreferredSkillCategories(
+                                surfaceAssistant,
+                                settings.assistantTags,
+                            ),
+                            skillWriter = { name, path, content ->
+                                skillManager.writeSkillFile(name, path, content)
+                            },
+                            categoryWriter = { name, category ->
+                                skillManager.setSkillCategory(name, category)
+                            },
                         )
-                    }
+                    )
                     if (surfaceAssistant.enableCompactContextTool) {
                         // T-02 / ② - model-initiated compaction. Reuses the manual compress
                         // pipeline end-to-end (see compactConversationFromTool) instead of
@@ -2085,84 +2566,46 @@ class ChatService(
                             )
                         )
                     }
-                    // P2-04 — an inherited child (surfaceAssistant === assistant) keeps the
-                    // global current-assistant MCP resolution; an explicitly surfaced child
-                    // resolves MCP against its own assistant.
-                    val allMcpTools = run {
-                        val raw = if (surfaceAssistant === assistant) {
-                            mcpManager.getAllAvailableTools()
-                        } else {
-                            mcpManager.getAllAvailableTools(surfaceAssistant)
-                        }
-                        // Upstream name validation: a server name that isn't pure
-                        // English+digits would produce an invalid `mcp__<name>__tool`
-                        // surface, so surface it as an error rather than emit a tool the
-                        // model can't address.
-                        // 2026-11-07: 原实现在 buildList 的 inline lambda 里用 `return` 中止
-                        // 整条消息；提取成 suspend lambda 后不允许非局部返回，改为跳过 MCP 工具
-                        // 继续构建本地工具——一个 MCP 配置错误不该让整个对话失败。
-                        val invalidNames = raw
-                            .map { it.second }
-                            .distinct()
-                            .filter { name -> name.isEmpty() || !name.all { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' } }
-                        if (invalidNames.isNotEmpty()) {
-                            addError(
-                                error = IllegalStateException(
-                                    context.getString(
-                                        R.string.error_mcp_invalid_server_name,
-                                        invalidNames.joinToString(", ")
-                                    )
-                                ),
-                                conversationId = conversationId,
-                            )
-                            emptyList()
-                        } else {
-                            raw
-                        }
-                    }
-                    if (surfaceAssistant.toolSurfaceMode == ToolSurfaceMode.PROGRESSIVE_CATALOG) {
-                        // T-03 / (1) - progressive tool exposure, now covering BOTH sources.
-                        //
-                        // MCP schemas are expensive by nature (one entry per remote tool, all
-                        // opaque to us). Local tools were originally exempt on the theory that
-                        // they are needed on nearly every turn — but a real device enabled 61
-                        // groups / 196 tools, and serializing all of them on every request was
-                        // a large fixed cost for tools most turns never touch. The split is now
-                        // declared in [LocalToolGroupPolicy]: cheap, constantly-used groups stay
-                        // direct, everything else is searchable. Both sources land in ONE
-                        // catalog so the model has a single discovery surface.
-                        val catalogEntries = buildList {
-                            addAll(localCatalogGroups.flatMap { option -> localCatalogEntries(option, surfaceContext) })
-                            addAll(allMcpTools.map { (serverId, serverName, tool) ->
-                                ToolCatalogEntry(
-                                    name = me.rerere.myagent.data.ai.mcp.buildMcpToolName(
-                                        serverId = serverId,
-                                        serverName = serverName,
-                                        toolName = tool.name,
-                                    ),
-                                    summary = mcpCatalogSummary(tool),
-                                    source = ToolCatalogSource.MCP,
-                                    tool = buildMcpTool(serverId, serverName, tool),
-                                )
-                            })
-                        }
-                        val catalog = ToolCatalog(entries = catalogEntries)
-                        val activation = toolActivationFor(conversationId)
-                        // Drop names whose tool disappeared since the last turn so a stale
-                        // activation can never attempt to inject a schema that no longer exists
-                        // (which would 400 the request).
-                        activation.retain(catalog.entries.mapTo(mutableSetOf()) { it.name })
-                        addAll(buildToolCatalogTools(catalog = catalog, activation = activation))
-                        activation.active().forEach { activeName ->
-                            catalog.entry(activeName)?.let { entry -> add(entry.tool) }
-                        }
+                    if (localSurface.useCatalog) {
+                        // T-03 / (1) - progressive tool exposure. One catalog covers all three
+                        // sources (local groups, MCP, plugin), so the model has a single
+                        // discovery surface and one activation set to reason about.
+                        val built = buildCatalogSurface(
+                            cataloguedGroups = localSurface.cataloguedGroups,
+                            mcpTools = allMcpTools,
+                            pluginTools = pluginSurface.runtime,
+                            pluginAdminTools = pluginSurface.admin,
+                            requiredNames = frozenRequested,
+                            invocationContext = surfaceContext,
+                            assistant = surfaceAssistant,
+                            conversationId = conversationId,
+                        )
+                        catalogSurface = built
+                        addAll(built.tools)
                     } else {
                         allMcpTools.forEach { (serverId, serverName, tool) ->
                             add(buildMcpTool(serverId, serverName, tool))
                         }
                     }
-                }.let { me.rerere.myagent.subagent.SubAgentSurface.apply(conversationId, it) }
+                }
+                // Plugin tools join BEFORE the freeze filter, so a narrowed sub-agent obeys its
+                // allow-list exactly like any built-in tool. A catalogued turn contributed only
+                // the ACTIVE plugin schemas above, and the host pool must lose exactly those —
+                // that is the whole contract, owned by ToolSurfaceComposer.
+                ToolSurfaceComposer.compose(
+                    builtinTools = builtinTools,
+                    pluginRuntime = pluginSurface.runtime,
+                    pluginAdmin = pluginSurface.admin,
+                    useCatalog = localSurface.useCatalog,
+                    cataloguedPluginNames = catalogSurface?.pluginNames ?: emptySet(),
+                    freeze = { me.rerere.myagent.subagent.SubAgentSurface.apply(conversationId, it) },
+                )
             }
+
+            // Assembled once up front so the host-tool pool the loop installs for
+            // `ctx.tool(...)` matches the first request's built-in surface exactly; every later
+            // step rebuilds the model surface through refreshTools.
+            val initialToolSurface = buildToolSurface()
 
             generationLoop.generateText(
                 settings = settings,
@@ -2179,9 +2622,11 @@ class ChatService(
                 // anything else) gets its runtime context into the system prompt without
                 // having to plumb a parameter all the way through sendMessage. Returns null
                 // for in-app conversations that didn't register one.
-                systemAddendum = me.rerere.myagent.data.ai.tools
-                    .ConversationSystemAddendum.get(conversationId),
-                isToolAutoApproved = { toolName ->
+                systemAddendum = listOfNotNull(
+                    me.rerere.myagent.data.ai.tools.ConversationSystemAddendum.get(conversationId),
+                    groupAddendum,
+                ).joinToString("\n\n").ifBlank { null },
+                isToolAutoApproved = { toolName, toolArgs ->
                     // The decision itself is pure — see ToolApprovalPolicy (unit-tested). Here
                     // we only supply the async inputs: the persisted blacklist + mode (one
                     // DataStore read), whether this conversation is headless, and any in-memory
@@ -2191,6 +2636,11 @@ class ChatService(
                     // command floor still blocks rm -rf / et al because GenerationLoop checks
                     // it before this.
                     val snapshot = toolApprovalPreferences.snapshot()
+                    // A per-chat grant is bound to the exact call (tool + canonical args), so
+                    // approving one write paints only that write, not every later use of the
+                    // same tool in this conversation.
+                    val callFingerprint = me.rerere.myagent.data.ai.tools.ToolApprovalScope
+                        .fingerprint(toolName, toolArgs)
                     me.rerere.myagent.data.ai.tools.ToolApprovalPolicy.shouldAutoApprove(
                         toolName = toolName,
                         blacklist = snapshot.blacklist,
@@ -2198,9 +2648,10 @@ class ChatService(
                         headless = me.rerere.myagent.data.ai.tools.HeadlessConversations
                             .shouldAutoApprove(conversationId),
                         allowedForChat = me.rerere.myagent.data.ai.tools.ToolApprovalAllowList
-                            .isAllowedForChat(conversationId, toolName),
+                            .isAllowedForChat(conversationId, toolName, callFingerprint),
                     )
                 },
+                recoveryNoteDelivery = agentRunRepository.recoveryNoteDelivery(),
                 onAfterToolExecution = { generatedMessages ->
                     if (messageRange != null || !settings.enableAutoCompaction) {
                         null
@@ -2268,7 +2719,15 @@ class ChatService(
                 conversationLorebookIds = conversation.lorebookIds,
                 workspaceCwd = conversation.workspaceCwd,
                 memoryPrompt = if (assistant.enableMemory) {
-                    memoryEngine.injectL1Prompt(assistant)
+                    // 混合模式：L1 摘要 + 最近 3 条行为（更早的行为交给 behavior_recall 工具）。
+                    buildString {
+                        append(memoryEngine.injectL1Prompt(assistant))
+                        val recent = memoryEngine.injectBehaviorsPrompt(assistant)
+                        if (recent.isNotBlank()) {
+                            if (isNotEmpty()) appendLine()
+                            append(recent)
+                        }
+                    }
                 } else "",
                 inputTransformers = buildList {
                     addAll(inputTransformers)
@@ -2281,9 +2740,14 @@ class ChatService(
                     add(ContextBudgetReminderTransformer)
                 },
                 outputTransformers = outputTransformers,
-                tools = buildSurfaceTools(),
-                refreshTools = buildSurfaceTools,
-                continuationFromPartial = continuationFromPartial,
+                tools = initialToolSurface.tools,
+                hostTools = initialToolSurface.hostTools,
+                refreshTools = { buildToolSurface().tools },
+                continuation = when {
+                    continueEditedAssistant -> AssistantContinuation.ContinueEditedAssistant
+                    continuationFromPartial -> AssistantContinuation.ResumeInterrupted
+                    else -> AssistantContinuation.None
+                },
             ).onCompletion { completionCause ->
                 // 本轮结束时仍有未消费的插话（通常是最后一个 chunk 之后才到）：
                 // 正常结束就转成普通排队消息，onGenerationFinished 会自动派发，不丢输入；
@@ -2344,6 +2808,10 @@ class ChatService(
                 }
             }.collect { chunk ->
                 when (chunk) {
+                    is GenerationChunk.TurnEnded -> {
+                        turnExitReason = chunk.reason
+                    }
+
                     is GenerationChunk.Messages -> {
                         val currentConversation = getConversationFlow(conversationId).value
                         val updatedConversation = if (compactedMessageView?.compaction != null) {
@@ -2387,6 +2855,29 @@ class ChatService(
         }
 
         val generationFailure = generationResult.exceptionOrNull()
+        // A budget stop is not a failure (nothing threw), but it must not stay silent either:
+        // the model never got to say "I'm not done". Published as a dismissible, UI-only notice
+        // keyed to this conversation — no message, no error card, no request-context pollution.
+        if (generationFailure == null) {
+            turnExitReason?.let { reason ->
+                val text = when (reason) {
+                    GenerationExitReason.STEP_BUDGET_EXHAUSTED -> context.getString(
+                        R.string.chat_turn_step_budget_exhausted,
+                        me.rerere.myagent.data.ai.limits.ToolRuntimeLimits.maxToolSteps,
+                    )
+                    GenerationExitReason.WALL_CLOCK_EXHAUSTED ->
+                        context.getString(R.string.chat_turn_wall_clock_exhausted)
+                    GenerationExitReason.LOOP_GUARD_TRIPPED ->
+                        context.getString(R.string.chat_turn_loop_guard_tripped)
+                }
+                // One notice per conversation: a turn that keeps hitting its budget must not
+                // stack banners the user has to dismiss one by one.
+                _turnNotices.update { list ->
+                    list.filterNot { it.conversationId == conversationId } +
+                        TurnNotice(conversationId = conversationId, text = text)
+                }
+            }
+        }
         // Screen-automation experience memory: whatever the agent just did to an app is written
         // to that app's cold-memory playbook here, by the host — the model never has to remember
         // to do it. Best-effort and no-op unless cold memory is configured.
@@ -2498,57 +2989,89 @@ class ChatService(
             }
         }
 
-        generationResult.onFailure {
-            if (it is CancellationException) throw it
-            sessions[conversationId]?.messageQueue?.pause()
+        try {
+            generationResult.onFailure {
+                if (it is CancellationException) throw it
+                sessions[conversationId]?.messageQueue?.pause()
 
-            // 取消 Live Update 通知
-            cancelLiveUpdateNotification(conversationId)
+                // 取消 Live Update 通知
+                cancelLiveUpdateNotification(conversationId)
 
-            // Persist the in-memory snapshot so the Auto/Pending → Denied transitions
-            // GenerationLoop did inside its try/catch (the "generation_failed" recovery
-            // path) survive a process restart. Without this, the failure path only
-            // updates memory and the persisted DB row keeps the stale Pending state
-            // forever — replay would re-run the loop against unrecoverable shape.
-            runCatching {
-                // A failed turn is always "stalled" (see isStalledTurn) - surface the continue
-                // chip via the same chatSuggestions field generateSuggestion writes, so
-                // ChatSuggestionsRow shows it even when enableSuggestion is off.
-                val final = getConversationFlow(conversationId).value.copy(
-                    chatSuggestions = listOf(context.getString(R.string.chat_suggestion_continue))
-                )
-                saveConversation(conversationId, final)
-            }.onFailure { saveErr ->
-                Log.w(TAG, "handleMessageComplete: failure-path save failed", saveErr)
-            }
-
-            it.printStackTrace()
-            addError(it, conversationId, title = context.getString(R.string.error_title_generation))
-            Logging.log(TAG, "handleMessageComplete: $it")
-            Logging.log(TAG, it.stackTraceToString())
-        }.onSuccess {
-            val finalConversation = getConversationFlow(conversationId).value
-
-            if (isStalledTurn(succeeded = true, lastMessage = finalConversation.currentMessages.lastOrNull())) {
-                // A stalled success (reasoning/tool-only turn) needs a way forward, not topic
-                // suggestions - set the continue chip directly and skip generateSuggestion.
-                saveConversation(
-                    conversationId,
-                    finalConversation.copy(
+                // Persist the in-memory snapshot so the Auto/Pending → Denied transitions
+                // GenerationLoop did inside its try/catch (the "generation_failed" recovery
+                // path) survive a process restart. Without this, the failure path only
+                // updates memory and the persisted DB row keeps the stale Pending state
+                // forever — replay would re-run the loop against unrecoverable shape.
+                runCatching {
+                    // A failed turn is always "stalled" (see isStalledTurn) - surface the continue
+                    // chip via the same chatSuggestions field generateSuggestion writes, so
+                    // ChatSuggestionsRow shows it even when enableSuggestion is off.
+                    val final = getConversationFlow(conversationId).value.copy(
                         chatSuggestions = listOf(context.getString(R.string.chat_suggestion_continue))
                     )
-                )
-            } else {
-                saveConversation(conversationId, finalConversation)
-                launchAuxJob(conversationId, AuxJobKind.SUGGESTION) {
-                    generateSuggestion(conversationId, finalConversation)
+                    saveConversation(conversationId, final)
+                }.onFailure { saveErr ->
+                    Log.w(TAG, "handleMessageComplete: failure-path save failed", saveErr)
+                }
+
+                it.printStackTrace()
+                addError(it, conversationId, title = context.getString(R.string.error_title_generation))
+                Logging.log(TAG, "handleMessageComplete: $it")
+                Logging.log(TAG, it.stackTraceToString())
+            }.onSuccess {
+                val finalConversation = getConversationFlow(conversationId).value
+
+                if (isStalledTurn(succeeded = true, lastMessage = finalConversation.currentMessages.lastOrNull())) {
+                    // A stalled success (reasoning/tool-only turn) needs a way forward, not topic
+                    // suggestions - set the continue chip directly and skip generateSuggestion.
+                    saveConversation(
+                        conversationId,
+                        finalConversation.copy(
+                            chatSuggestions = listOf(context.getString(R.string.chat_suggestion_continue))
+                        )
+                    )
+                } else {
+                    saveConversation(conversationId, finalConversation)
+                    launchAuxJob(conversationId, AuxJobKind.SUGGESTION) {
+                        generateSuggestion(conversationId, finalConversation)
+                    }
+                }
+
+                launchAuxJob(conversationId, AuxJobKind.TITLE) {
+                    generateTitle(conversationId, finalConversation)
                 }
             }
-
-            launchAuxJob(conversationId, AuxJobKind.TITLE) {
-                generateTitle(conversationId, finalConversation)
+        } finally {
+            // 同桌/群聊：作者标记必须**最后**落库，而且只能标本轮真正写出来的消息。
+            // 放在 finally 里是因为被取消（用户按停止）同样要走这条：走上面的成功/失败保存
+            // 会漏掉它，重启后最后一条 assistant 消息没有作者，轮转就会退回第一位/重复同一人。
+            // NonCancellable 是必需的：取消已经把协程置为 cancelled，Room 写入会立刻抛
+            // CancellationException，那样这条标记永远进不了库。
+            if (groupMembers.size > 1) {
+                withContext(NonCancellable) {
+                    runCatching {
+                        persistTurnAuthorStamp(conversationId, assistant.id, messageIdsBeforeTurn)
+                    }.onFailure { Log.w(TAG, "Group chat: author stamp failed", it) }
+                }
             }
         }
+    }
+
+    /**
+     * 同桌/群聊：把本轮产出的 assistant 消息记到 [authorId] 名下并立即落库（见
+     * [markTurnAuthor]）。持久化是这次修复的重点：作者只存在内存里时，取消/进程死亡会把
+     * 轮转顺序丢掉，下一位发言者就会算错。
+     */
+    private suspend fun persistTurnAuthorStamp(
+        conversationId: Uuid,
+        authorId: Uuid,
+        messageIdsBefore: Set<Uuid>,
+    ) {
+        val stamped = getConversationFlow(conversationId).value.markTurnAuthor(authorId, messageIdsBefore)
+        // saveConversation takes the per-conversation persistence mutex, so this write is
+        // ordered after any in-flight streaming snapshot instead of racing it, and it syncs the
+        // in-memory state so the UI shows the author immediately.
+        saveConversation(conversationId, stamped)
     }
 
     private suspend fun createWorkspaceToolsIfReady(workspaceId: String?, cwd: String? = null): List<Tool> {
@@ -3931,6 +4454,7 @@ class ChatService(
                     conversationId = conversationId,
                     conversation = getConversationFlow(conversationId).value,
                     updateSearchIndex = updateSearchIndex,
+                    streamingSnapshot = true,
                 )
             }
         }.onFailure {
@@ -3967,6 +4491,8 @@ class ChatService(
         conversationId: Uuid,
         conversation: Conversation,
         updateSearchIndex: Boolean = true,
+        /** True for the 500 ms token-streaming flush: see [ConversationRepository.updateConversationStreaming]. */
+        streamingSnapshot: Boolean = false,
     ): Boolean {
         if (conversation.id in deletedConversationIds) return false
         val exists = conversationRepo.existsConversationById(conversation.id)
@@ -3993,6 +4519,8 @@ class ChatService(
                 conversation = conversation,
                 updateSearchIndex = updateSearchIndex,
             )
+        } else if (streamingSnapshot) {
+            conversationRepo.updateConversationStreaming(conversation)
         } else {
             conversationRepo.updateConversation(
                 conversation = conversation,

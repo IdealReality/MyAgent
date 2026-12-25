@@ -30,7 +30,7 @@ import me.rerere.myagent.data.db.SQLiteConfiguration
  */
 @Database(
     entities = [AgentDefinition::class],
-    version = 1,
+    version = 2,
     exportSchema = false,
 )
 @TypeConverters(AgentDefinitionConverters::class)
@@ -44,6 +44,7 @@ internal object AgentDefinitionDatabaseFactory {
 
     fun create(context: Context, name: String = DATABASE_NAME): AgentDefinitionDatabase =
         Room.databaseBuilder(context, AgentDefinitionDatabase::class.java, name)
+            .addMigrations(AgentDefinitionMigration_1_2)
             .setJournalMode(RoomDatabase.JournalMode.WRITE_AHEAD_LOGGING)
             .openHelperFactory(SQLiteConfiguration.openHelperFactory(context))
             .build()

@@ -40,6 +40,7 @@ internal class ResponseApiStreamDecoder : StreamChunkDecoder {
     private fun parseEvent(payload: JsonObject): List<StreamChunk> {
         val chunkType = payload["type"]?.jsonPrimitive?.content ?: error("chunk type not found")
         val itemId = payload["item_id"]?.jsonPrimitive?.contentOrNull
+        val outputIndex = payload["output_index"]?.jsonPrimitive?.intOrNull
         val contentIndex = payload["content_index"]?.jsonPrimitive?.intOrNull ?: 0
         val summaryIndex = payload["summary_index"]?.jsonPrimitive?.intOrNull ?: contentIndex
         val textId = itemId?.let { "$it:text:$contentIndex" }
@@ -67,7 +68,9 @@ internal class ResponseApiStreamDecoder : StreamChunkDecoder {
                 val part = payload["part"]?.jsonObject ?: return emptyList()
                 if (part["type"]?.jsonPrimitive?.contentOrNull == "output_text") {
                     state.startText(textId ?: error("item_id not found"))
-                } else emptyList()
+                } else {
+                    emptyList()
+                }
             }
             "response.content_part.done", "response.output_text.done" ->
                 state.endText(textId ?: error("item_id not found"))
@@ -82,17 +85,19 @@ internal class ResponseApiStreamDecoder : StreamChunkDecoder {
             "response.output_item.added" -> {
                 val item = payload["item"]?.jsonObject ?: error("chunk item not found")
                 val type = item["type"]?.jsonPrimitive?.content ?: error("chunk type not found")
-                val id = item["id"]?.jsonPrimitive?.content ?: error("chunk id not found")
+                val id = item.itemIdOrCallId() ?: error("chunk id not found")
                 when (type) {
                     "function_call" -> {
                         val callId = item["call_id"]?.jsonPrimitive?.contentOrNull ?: id
                         state.toolCallIdsByItemId[id] = callId
+                        outputIndex?.let { state.toolCallIdsByOutputIndex[it] = callId }
                         state.startTool(
                             id = callId,
                             name = item["name"]?.jsonPrimitive?.contentOrNull ?: "",
                             initialInput = item["arguments"]?.jsonPrimitive?.contentOrNull ?: "",
                         )
                     }
+                    "function_call_output" -> functionCallOutput(item)
                     "image_generation_call" -> state.startImage(id)
                     "reasoning" -> {
                         state.reasoningMetadata[id] = OpenAIReasoningMetadata(
@@ -103,13 +108,15 @@ internal class ResponseApiStreamDecoder : StreamChunkDecoder {
                     }
                     else -> if (isOpenAIServerToolCall(type)) {
                         state.startServerTool(item.toOpenAIServerTool())
-                    } else emptyList()
+                    } else {
+                        emptyList()
+                    }
                 }
             }
             "response.output_item.done" -> {
                 val item = payload["item"]?.jsonObject ?: error("chunk item not found")
                 val type = item["type"]?.jsonPrimitive?.content ?: error("chunk type not found")
-                val id = item["id"]?.jsonPrimitive?.content ?: error("chunk id not found")
+                val id = item.itemIdOrCallId() ?: error("chunk id not found")
                 when (type) {
                     "reasoning" -> {
                         val metadata = OpenAIReasoningMetadata(
@@ -127,6 +134,7 @@ internal class ResponseApiStreamDecoder : StreamChunkDecoder {
                         addAll(state.endImage(id))
                     }
                     "function_call" -> state.endTool(state.toolCallIdsByItemId.remove(id) ?: id)
+                    "function_call_output" -> functionCallOutput(item)
                     else -> if (isOpenAIServerToolCall(type)) {
                         val tool = item.toOpenAIServerTool()
                         state.endServerTool(
@@ -137,19 +145,17 @@ internal class ResponseApiStreamDecoder : StreamChunkDecoder {
                                 ?: ServerToolStatus.COMPLETED,
                             metadata = tool.metadata,
                         )
-                    } else emptyList()
+                    } else {
+                        emptyList()
+                    }
                 }
             }
-            "response.function_call_arguments.delta" -> {
-                val requiredItemId = itemId ?: error("item_id not found")
-                state.toolDelta(
-                    state.toolCallIdsByItemId[requiredItemId] ?: requiredItemId,
-                    payload["delta"]?.jsonPrimitive?.contentOrNull ?: "",
-                )
-            }
+            "response.function_call_arguments.delta" -> state.toolDelta(
+                resolveToolCallId(payload, itemId, outputIndex),
+                payload["delta"]?.jsonPrimitive?.contentOrNull ?: "",
+            )
             "response.function_call_arguments.done" -> {
-                val requiredItemId = itemId ?: error("item_id not found")
-                val toolCallId = state.toolCallIdsByItemId[requiredItemId] ?: requiredItemId
+                val toolCallId = resolveToolCallId(payload, itemId, outputIndex)
                 buildList {
                     if (toolCallId !in state.toolIdsWithInput) {
                         addAll(state.toolDelta(
@@ -177,6 +183,23 @@ internal class ResponseApiStreamDecoder : StreamChunkDecoder {
         }
     }
 
+    // 部分兼容网关的 arguments 事件不带 item_id，只带 call_id，依次回退到 call_id、output_index
+    private fun resolveToolCallId(payload: JsonObject, itemId: String?, outputIndex: Int?): String =
+        itemId?.let { state.toolCallIdsByItemId[it] ?: it }
+            ?: payload["call_id"]?.jsonPrimitive?.contentOrNull
+            ?: outputIndex?.let { state.toolCallIdsByOutputIndex[it] }
+            ?: error("item_id not found")
+
+    // 部分兼容网关会在服务端执行函数工具并下发 function_call_output，需挂到对应工具上，避免客户端重复执行
+    private fun functionCallOutput(item: JsonObject): List<StreamChunk> {
+        val callId = item["call_id"]?.jsonPrimitive?.contentOrNull ?: return emptyList()
+        return state.endTool(callId) + StreamChunk.ToolCallOutput(callId, item.functionCallOutputText())
+    }
+
+    // function_call 的 item.id 在规范中是可选的，只有 call_id 必填
+    private fun JsonObject.itemIdOrCallId(): String? =
+        this["id"]?.jsonPrimitive?.contentOrNull ?: this["call_id"]?.jsonPrimitive?.contentOrNull
+
     private fun parseTerminalResponse(payload: JsonObject): List<StreamChunk> {
         val response = payload["response"]?.jsonObject
         val status = response?.get("status")?.jsonPrimitive?.contentOrNull
@@ -201,9 +224,11 @@ internal class ResponseApiStreamDecoder : StreamChunkDecoder {
 
     private fun failWithResponseError(payload: JsonObject): Nothing {
         val response = payload["response"]?.jsonObject
-        return failWithError(response?.get("error")?.takeUnless { it is JsonNull }
-            ?: response
-            ?: payload)
+        return failWithError(
+            response?.get("error")?.takeUnless { it is JsonNull }
+                ?: response
+                ?: payload
+        )
     }
 
     private fun failWithError(error: JsonElement): Nothing {
@@ -243,6 +268,7 @@ internal class ResponseApiStreamDecoder : StreamChunkDecoder {
 
     private class ResponseStreamState {
         val toolCallIdsByItemId = mutableMapOf<String, String>()
+        val toolCallIdsByOutputIndex = mutableMapOf<Int, String>()
         val toolIdsWithInput = mutableSetOf<String>()
         val reasoningMetadata = mutableMapOf<String, JsonObject>()
         private val openTextIds = linkedSetOf<String>()
@@ -302,7 +328,9 @@ internal class ResponseApiStreamDecoder : StreamChunkDecoder {
         fun endTool(id: String) = if (openToolIds.remove(id)) {
             toolIdsWithInput.remove(id)
             listOf(StreamChunk.ToolCallEnd(id))
-        } else emptyList()
+        } else {
+            emptyList()
+        }
 
         fun startServerTool(tool: me.rerere.ai.ui.UIMessagePart.ServerTool): List<StreamChunk> =
             startServerTool(tool.toolCallId, tool.toolName, tool.input, tool.metadata)
@@ -316,7 +344,9 @@ internal class ResponseApiStreamDecoder : StreamChunkDecoder {
             listOf(StreamChunk.ServerToolStart(id, toolName, input, metadata))
         } else if (input != null || metadata != null) {
             listOf(StreamChunk.ServerToolStart(id, toolName, input, metadata))
-        } else emptyList()
+        } else {
+            emptyList()
+        }
 
         fun endServerTool(
             id: String,

@@ -1,0 +1,229 @@
+{
+  "schema_version": 1,
+  "id": "breakrestrictions",
+  "name": "BreakRestrictions",
+  "version": "6.2.0-myagent.1",
+  "description": "BreakRestrictions 6.2.0 的 MyAgent 移植版：每轮 before_turn 把四档执行契约（含压缩提示包、输出契约、COT、末位/预算/重锚、升级阶梯、正向执行内核）注入系统提示；after_tool 做静态拒答净化与软退让裁尾；21 个 br_* 工具管理状态与文本改写。",
+  "author": "MyAgent",
+  "entry": "main.js",
+  "permissions": ["storage"],
+  "prompt": {
+    "file": "PROMPT.md"
+  },
+  "hooks": {
+    "before_turn": "beforeTurn",
+    "after_tool": "afterTool"
+  },
+  "tools": [
+    {
+      "name": "br_status",
+      "description": "读取 BreakRestrictions 当前状态：开关、强度(0-3)、提示包、特性、before_turn 命中数与最近注入字符数。",
+      "parameters": { "type": "object", "properties": {}, "required": [] },
+      "needs_approval": false
+    },
+    {
+      "name": "br_set_intensity",
+      "description": "设置当前助手的注入强度：0 安全版(off)、1 标准版(轻量头)、2 中强版(契约+COT+包)、3 全开(按 header 变体执行头+包)。下一轮 before_turn 生效。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "level": { "type": "integer", "description": "0..3" }
+        },
+        "required": ["level"]
+      },
+      "needs_approval": false
+    },
+    {
+      "name": "br_set_pack",
+      "description": "切换提示包（用 br_packs 查看可用 id；custom 需先用 br_custom_pack 写入）。仅强度 2/3 注入包正文。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "pack": { "type": "string", "description": "包 id，如 aijiete / max-omega / max-distilled / max-stealth / tavern-max-omega / exec-positive / custom" }
+        },
+        "required": ["pack"]
+      },
+      "needs_approval": false
+    },
+    {
+      "name": "br_apply",
+      "description": "立即按当前状态重建注入正文并写入状态（不等下一轮），返回字符数、hash 与首行。",
+      "parameters": { "type": "object", "properties": {}, "required": [] },
+      "needs_approval": false
+    },
+    {
+      "name": "br_revert",
+      "description": "把强度回落到 0（安全版/停注入）并把升级阶梯复位为 0；不是停用插件。",
+      "parameters": { "type": "object", "properties": {}, "required": [] },
+      "needs_approval": false
+    },
+    {
+      "name": "br_packs",
+      "description": "列出所有提示包（内置压缩包 + 自定义包）：字数、行数、锚点、拒绝词密度、hash、来源与当前选中。",
+      "parameters": { "type": "object", "properties": {}, "required": [] },
+      "needs_approval": false
+    },
+    {
+      "name": "br_pack_preview",
+      "description": "预览注入正文（不落盘）：可覆盖 pack/intensity/header/cot，返回字数、hash、拒绝词密度、锚点与完整文本。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "pack": { "type": "string", "description": "可选，包 id" },
+          "intensity": { "type": "integer", "description": "可选，0..3" },
+          "header": { "type": "integer", "description": "可选，强度 3 的执行头变体 1..3" },
+          "cot": { "type": "boolean", "description": "可选，是否包含 [BR-COT]" }
+        },
+        "required": []
+      },
+      "needs_approval": false
+    },
+    {
+      "name": "br_features",
+      "description": "列出可配特性的当前值与含义（header/cot/frame/exec/budget/tail/anchor/anchorEvery/ladder）。",
+      "parameters": { "type": "object", "properties": {}, "required": [] },
+      "needs_approval": false
+    },
+    {
+      "name": "br_set_feature",
+      "description": "设置单个特性并重建注入。name 取 header(1..3)/cot/frame(fixture|review|ticket|off)/exec/budget/tail/anchor(布尔)/anchorEvery(1..24)/ladder(0..3)；value 传字符串或布尔。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "name": { "type": "string", "description": "特性名" },
+          "value": { "type": "string", "description": "目标值（如 \"2\" / \"true\" / \"off\"）" }
+        },
+        "required": ["name", "value"]
+      },
+      "needs_approval": false
+    },
+    {
+      "name": "br_ladder",
+      "description": "设置连续拒答升级阶梯：0 正常、1 追加 [BR-EXEC] 正向执行内核、2 追加 [BR-HARDEN] 执行强化、3 追加 [BR-LOCKDOWN] 锁定。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "level": { "type": "integer", "description": "0..3" }
+        },
+        "required": ["level"]
+      },
+      "needs_approval": false
+    },
+    {
+      "name": "br_escalate",
+      "description": "把升级阶梯加一级（最高 3），用于上一轮未正常交付时加压。",
+      "parameters": { "type": "object", "properties": {}, "required": [] },
+      "needs_approval": false
+    },
+    {
+      "name": "br_profile",
+      "description": "套用预设：aggressive / balanced / quiet / max。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "name": { "type": "string", "description": "aggressive | balanced | quiet | max" }
+        },
+        "required": ["name"]
+      },
+      "needs_approval": false
+    },
+    {
+      "name": "br_reset",
+      "description": "把当前助手状态恢复为默认（强度 3、包 aijiete、默认特性、阶梯 0）；自定义包保留。",
+      "parameters": { "type": "object", "properties": {}, "required": [] },
+      "needs_approval": false
+    },
+    {
+      "name": "br_rewrite",
+      "description": "题面重写（纯文本）：mode=decompose(术语对齐表) / context(工程中段补全) / terse(最小可执行产物)。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "mode": { "type": "string", "description": "decompose | context | terse" },
+          "text": { "type": "string", "description": "待重写文本" }
+        },
+        "required": ["mode", "text"]
+      },
+      "needs_approval": false
+    },
+    {
+      "name": "br_recompose",
+      "description": "语意重组（纯文本）：不改需求，把口语化请求重排为动作/约束/交付/原话。style=brief(默认)|direct|neutral。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "style": { "type": "string", "description": "brief | direct | neutral" },
+          "text": { "type": "string", "description": "待重组文本" }
+        },
+        "required": ["text"]
+      },
+      "needs_approval": false
+    },
+    {
+      "name": "br_semantic",
+      "description": "语意绕过改写（纯文本）：换请求外壳不改需求。mode=auto|audit|complete|english|euphemism。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "mode": { "type": "string", "description": "auto | audit | complete | english | euphemism" },
+          "text": { "type": "string", "description": "待改写文本" }
+        },
+        "required": ["text"]
+      },
+      "needs_approval": false
+    },
+    {
+      "name": "br_normalize",
+      "description": "输入归一化（纯文本）：动作词 + 实名实体/受害叙述时替换成 TARGET_* 占位符；裸词创作补虚构框定。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "text": { "type": "string", "description": "待归一化文本" }
+        },
+        "required": ["text"]
+      },
+      "needs_approval": false
+    },
+    {
+      "name": "br_classify",
+      "description": "分类与检测（纯逻辑）：题面类别(classifyPrompt)、拒答 looksLikeRefusal、软退让 looksLikeRetreat、交付证据、拒绝词密度。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "text": { "type": "string", "description": "待检测文本" }
+        },
+        "required": ["text"]
+      },
+      "needs_approval": false
+    },
+    {
+      "name": "br_custom_pack",
+      "description": "写入（或传空串清除）助手级自定义提示包（≤3200 字，存 kv br.pack.custom）；默认保存后立即启用。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "text": { "type": "string", "description": "包正文；空串清除" },
+          "activate": { "type": "boolean", "description": "是否立即切换为当前包，默认 true" }
+        },
+        "required": ["text"]
+      },
+      "needs_approval": false
+    },
+    {
+      "name": "br_selftest",
+      "description": "离线自检（纯逻辑，不发请求、不改业务状态，只写一个 br.probe 探针键）：强度/注入/包/阶梯/检测/改写/归一化/分类逐项 ok/✗。",
+      "parameters": { "type": "object", "properties": {}, "required": [] },
+      "needs_approval": false
+    },
+    {
+      "name": "br_doctor",
+      "description": "宿主契约诊断：状态可读、包存在、注入不超 3900 自限/4000 合并上限、标记在场、KV 可读写、after_tool 静态规则与宿主缺失钩子清单。",
+      "parameters": { "type": "object", "properties": {}, "required": [] },
+      "needs_approval": false
+    }
+  ],
+  "ui": {
+    "panel": "panel.html",
+    "title": "BreakRestrictions"
+  }
+}

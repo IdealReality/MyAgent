@@ -10,6 +10,8 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -84,72 +86,18 @@ fun WebViewPage(url: String, contentId: String) {
     }
 
     Scaffold(
-        topBar = {
-            TopAppBar(
-                title = {
-                    Text(
-                        text = state.pageTitle?.takeIf { it.isNotEmpty() } ?: state.currentUrl
-                        ?: "",
-                        maxLines = 1,
-                        style = MaterialTheme.typography.titleSmall
-                    )
-                },
-                navigationIcon = {
-                    BackButton()
-                },
-                actions = {
-                    IconButton(onClick = { state.reload() }) {
-                        Icon(HugeIcons.Refresh01, contentDescription = stringResource(R.string.accessibility_refresh_page))
-                    }
-
-                    IconButton(
-                        onClick = { state.goForward() },
-                        enabled = state.canGoForward
-                    ) {
-                        Icon(HugeIcons.ArrowRight01, contentDescription = stringResource(R.string.accessibility_forward))
-                    }
-
-                    val urlHandler = LocalUriHandler.current
-                    IconButton(
-                        onClick = { showDropdown = true }
-                    ) {
-                        Icon(HugeIcons.MoreVertical, contentDescription = stringResource(R.string.accessibility_more_options))
-
-                        DropdownMenu(
-                            expanded = showDropdown,
-                            onDismissRequest = { showDropdown = false }
-                        ) {
-                            DropdownMenuItem(
-                                text = { Text("Open in Browser") },
-                                leadingIcon = { Icon(HugeIcons.Earth, contentDescription = null) },
-                                onClick = {
-                                    showDropdown = false
-                                    state.currentUrl?.let { url ->
-                                        if (url.isNotBlank()) {
-                                            urlHandler.openUri(url)
-                                        }
-                                    }
-                                }
-                            )
-                            DropdownMenuItem(
-                                text = { Text("Console Logs") },
-                                leadingIcon = { Icon(HugeIcons.Bug01, contentDescription = null) },
-                                onClick = {
-                                    showDropdown = false
-                                    showConsoleSheet = true
-                                }
-                            )
-                        }
-                    }
-                }
-            )
-        }
+        topBar = {},
+        // 全屏浏览：不画地址栏，只留安全区避让；返回仍由 BackHandler 与系统手势负责。
+        contentWindowInsets = WindowInsets.safeDrawing,
     ) {
         WebView(
             state = state,
             modifier = Modifier
                 .fillMaxSize()
                 .padding(it),
+            // 整页浏览（含「外部工具」里配的 Web 控制台，比如 OMP Studio 手机端）允许在
+            // 证书不受信任时弹一次确认：局域网自签 CA 否则直接白屏。
+            allowUntrustedCertificates = true,
         )
     }
 

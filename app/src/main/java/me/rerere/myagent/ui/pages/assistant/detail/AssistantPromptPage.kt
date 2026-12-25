@@ -26,7 +26,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.input.TextFieldState
-import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -171,9 +170,12 @@ private fun AssistantPromptContent(
     ) {
         // 应用级系统提示词：所有助手共用的最底层人格段，先于助手自己的提示词进入 system。
         val settingsStore = koinInject<me.rerere.myagent.data.datastore.SettingsStore>()
-        val globalPromptValue = rememberTextFieldState(
-            initialText = settings.globalSystemPrompt,
-        )
+        // 不用 rememberTextFieldState：它会把整段文本和撤销历史写进 saved state，
+        // 提示词过大时切后台会触发 TransactionTooLargeException（上游 836d04014）。
+        // 内容已通过 rememberPromptTextSync 实时持久化，无需再走 saved state。
+        val globalPromptValue = remember {
+            TextFieldState(initialText = settings.globalSystemPrompt)
+        }
         // 防抖写盘：逐键 settingsStore.update 等于逐键全量序列化 + 落盘。
         rememberPromptTextSync(globalPromptValue) { text ->
             settingsStore.update { it.copy(globalSystemPrompt = text) }
@@ -209,9 +211,9 @@ private fun AssistantPromptContent(
                 modifier = Modifier.padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                val systemPromptValue = rememberTextFieldState(
-                    initialText = assistant.systemPrompt,
-                )
+                val systemPromptValue = remember {
+                    TextFieldState(initialText = assistant.systemPrompt)
+                }
                 // 防抖 + 事务式字段更新：整对象回写在防抖窗口内会吃掉别的字段改动。
                 rememberPromptTextSync(systemPromptValue) { text ->
                     onPromptChange(text)

@@ -155,7 +155,9 @@ object VirtualDisplayController {
         densityDpi: Int,
         surface: Surface,
     ): VirtualDisplay {
-        return if (android.os.Build.VERSION.SDK_INT >= 33) {
+        // VirtualDisplayConfig and the builder overload arrive in API 34, not 33 — gating on 33
+        // would throw NoClassDefFoundError on an API-33 device.
+        return if (android.os.Build.VERSION.SDK_INT >= 34) {
             val config = android.hardware.display.VirtualDisplayConfig.Builder(name, width, height, densityDpi)
                 .setSurface(surface)
                 .build()

@@ -80,7 +80,8 @@ class BugReportBuilder(private val context: Context) {
 
         This ZIP was generated locally on the device. It contains:
           * meta.txt   — app version + device + Android info
-          * logcat.txt — last ~60 minutes of system log, secrets redacted
+          * logcat.txt — the last ~5000 system log lines (all processes, not filtered to
+                         this app), with known secret patterns redacted
 
         It does NOT contain:
           * Your conversations
@@ -133,7 +134,9 @@ object SecretRedactor {
         // 30+ char base64-shaped tokens (alnum + + / =) — broad catch for raw tokens
         // logged outside a header context. Avoids matching `[redacted]`-style markers
         // because those are short.
-        Regex("""\b[A-Za-z0-9+/]{30,}={0,2}\b""") to "[redacted-b64]",
+        // base64url (`-`/`_`) is what JWT segments and most keys actually use; the plain
+        // `+/` class let a whole bearer token through untouched.
+        Regex("""\b[A-Za-z0-9+/_-]{30,}={0,2}\b""") to "[redacted-b64]",
         // ssh:// or sftp:// urls with embedded creds
         Regex("""(ssh|sftp)://[^\s/@]+@""") to "$1://[redacted]@",
     )

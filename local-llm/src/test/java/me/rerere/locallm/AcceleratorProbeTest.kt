@@ -66,6 +66,14 @@ class AcceleratorProbeTest {
         assertEquals(true, AcceleratorProbe.defaultForceCpu("UNKNOWN", "Tensor G2"))
     }
 
+    @Test fun `Adreno 6xx defaults to CPU while newer Qualcomm keeps GPU`() {
+        for (soc in listOf("SM8150", "SM8250", "SM8250-AB", "SM8350", "SM8450")) {
+            assertEquals(true, AcceleratorProbe.defaultForceCpu("Qualcomm", soc))
+        }
+        assertEquals(false, AcceleratorProbe.defaultForceCpu("Qualcomm", "SM8550"))
+        assertEquals(false, AcceleratorProbe.defaultForceCpu("Qualcomm", "SM8650"))
+    }
+
     @Test fun `defaultForceCpu is false for Qualcomm`() {
         assertEquals(false, AcceleratorProbe.defaultForceCpu("QTI", "SM7325"))
     }

@@ -2,6 +2,7 @@ package me.rerere.myagent.data.agentrun
 
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.annotation.SuppressLint
 import android.content.Context
 import android.util.Log
 import androidx.core.app.NotificationCompat
@@ -53,15 +54,41 @@ class AgentRunBootRecovery(
                 logSafe { Log.i(TAG, "runRecovery: no stranded runs") }
                 return@runCatching 0
             }
-            val flipped = repository.markAllProcessLost(stranded.map { it.id })
-            logSafe { Log.w(TAG, "runRecovery: flipped $flipped stranded run(s) to process_lost") }
-            if (flipped > 0) {
+            val flippedIds = repository.markAllProcessLost(stranded.map { it.id })
+            logSafe { Log.w(TAG, "runRecovery: flipped ${flippedIds.size} stranded run(s) to process_lost") }
+            if (flippedIds.isNotEmpty()) {
+                // Record what happened on the row itself, so the conversation that owned it
+                // can be told the next time it runs. The model is the one that repeats
+                // side effects; a notification only reaches the person.
+                flippedIds.forEach { id ->
+                    val row = stranded.firstOrNull { it.id == id } ?: return@forEach
+                    repository.markRecoveryPending(
+                        id = id,
+                        conversationId = repository.conversationIdOf(row),
+                        note = recoveryNote(row),
+                    )
+                }
                 runCatching { notifyStranded(stranded) }
                     .onFailure { logSafe { Log.w(TAG, "notifyStranded failed", it) } }
             }
-            flipped
+            flippedIds.size
         }.onFailure { logSafe { Log.w(TAG, "runRecovery failed", it) } }
             .getOrDefault(0)
+    }
+
+    /**
+     * The text the conversation's model receives. It must say three things a generic
+     * "something failed" cannot: what was interrupted, that the outcome is unknown, and that
+     * the right move is to verify before repeating — the only instruction that prevents a
+     * duplicated message or write.
+     */
+    private fun recoveryNote(run: AgentRun): String {
+        val kind = AgentRunKind.fromWire(run.kind)?.wire ?: run.kind
+        return "A background run (kind=$kind, id=${run.domainId}) was interrupted when the app " +
+            "process was killed, so its outcome is unknown. Before repeating any external " +
+            "action it may have taken (sent messages, created or updated remote objects, " +
+            "written files), verify what actually landed. If you cannot verify a side effect, " +
+            "ask the user instead of redoing it."
     }
 
     companion object {
@@ -75,6 +102,9 @@ class AgentRunBootRecovery(
          * Fixed notification id so a subsequent boot replaces the prior aggregate rather
          * than stacking them.
          */
+        // POST_NOTIFICATIONS may be denied: NotificationManagerCompat.notify then drops the
+        // notification silently, and the whole block is already wrapped in runCatching.
+        @SuppressLint("MissingPermission")
         private fun postAggregateNotification(context: Context, stranded: List<AgentRun>) {
             runCatching {
                 val nm = context.getSystemService(NotificationManager::class.java) ?: return

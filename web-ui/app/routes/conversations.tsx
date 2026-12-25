@@ -6,6 +6,7 @@ import {
   ConversationQuickJump,
   getConversationMessageAnchorId,
 } from "~/components/conversation-quick-jump";
+import { ConversationFind } from "~/components/conversation-find";
 import { ConversationSidebar } from "~/components/conversation-sidebar";
 import {
   Conversation,
@@ -15,7 +16,6 @@ import {
 } from "~/components/extended/conversation";
 import { ChatInput } from "~/components/input/chat-input";
 import { ChatMessage } from "~/components/message/chat-message";
-import { Button } from "~/components/ui/button";
 import { Drawer, DrawerContent } from "~/components/ui/drawer";
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "~/components/ui/resizable";
 import { TypingIndicator } from "~/components/ui/typing-indicator";
@@ -27,8 +27,13 @@ import { useFolders } from "~/hooks/use-folders";
 import { useCurrentModel } from "~/hooks/use-current-model";
 import { getAssistantDisplayName, getModelDisplayName } from "~/lib/display";
 import { convertConversationToMarkdown, downloadMarkdown } from "~/lib/export-markdown";
+import {
+  applyNodeUpdate,
+  shouldApplyConversation,
+  streamReconnectDelay,
+} from "~/lib/conversation-stream";
 import { cn } from "~/lib/utils";
-import api, { sse } from "~/services/api";
+import api, { ApiError, sse } from "~/services/api";
 import { useChatInputStore, useAppStore } from "~/stores";
 import { WorkbenchHost } from "~/components/workbench/workbench-host";
 import {
@@ -138,6 +143,13 @@ function getQuickJumpPreview(
     case "text":
       return t("conversations.preview.empty_message");
   }
+}
+
+function getMessageFindText(message: MessageDto): string {
+  return message.parts
+    .filter((part): part is Extract<UIMessagePart, { type: "text" }> => part.type === "text")
+    .map((part) => part.text)
+    .join("\n");
 }
 
 function isAttachmentPart(
@@ -277,45 +289,17 @@ function buildEditedParts(session: EditingSession, draftParts: UIMessagePart[]):
   return [...preservedParts, ...appendedAttachments];
 }
 
-function applyNodeUpdate(
-  conversation: ConversationDto,
-  event: ConversationNodeUpdateEventDto,
-): ConversationDto {
-  if (conversation.id !== event.conversationId) {
-    return conversation;
-  }
-
-  const nextNodes = [...conversation.messages];
-  const indexById = nextNodes.findIndex((node) => node.id === event.nodeId);
-  const targetIndex = indexById >= 0 ? indexById : event.nodeIndex;
-
-  if (targetIndex < 0) {
-    return conversation;
-  }
-
-  if (targetIndex < nextNodes.length) {
-    nextNodes[targetIndex] = event.node;
-  } else if (targetIndex === nextNodes.length) {
-    nextNodes.push(event.node);
-  } else {
-    return conversation;
-  }
-
-  return {
-    ...conversation,
-    messages: nextNodes,
-    updateAt: event.updateAt,
-    isGenerating: event.isGenerating,
-  };
-}
-
 function useConversationDetail(activeId: string | null, updateSummary: ConversationSummaryUpdater) {
   const { t } = useTranslation("page");
   const [detail, setDetail] = React.useState<ConversationDto | null>(null);
   const [detailLoading, setDetailLoading] = React.useState(false);
   const [detailError, setDetailError] = React.useState<string | null>(null);
+  // Mirrors `detail` synchronously: stream callbacks and the one-shot GET fire outside React's
+  // render cycle, and the race between them must compare the latest payload, not a stale closure.
+  const detailRef = React.useRef<ConversationDto | null>(null);
 
   const resetDetail = React.useCallback(() => {
+    detailRef.current = null;
     setDetail(null);
     setDetailError(null);
     setDetailLoading(false);
@@ -328,74 +312,134 @@ function useConversationDetail(activeId: string | null, updateSummary: Conversat
     }
 
     let mounted = true;
+    let streamController: AbortController | null = null;
+    let reconnectTimer: number | undefined;
+    let fatalStreamError = false;
+
     setDetailLoading(true);
     setDetailError(null);
 
-    const abortController = new AbortController();
+    const commitConversation = (next: ConversationDto) => {
+      if (!mounted) return;
+      // The SSE snapshot and the initial GET race; the newer write wins. Without this the GET
+      // response could roll the UI back one update after a snapshot already landed.
+      if (!shouldApplyConversation(detailRef.current, next)) return;
+      detailRef.current = next;
+      setDetail(next);
+      updateSummary(toConversationSummaryUpdate(next));
+    };
 
-    api
-      .get<ConversationDto>(`conversations/${activeId}`)
+    const requestController = new AbortController();
+    void api
+      .get<ConversationDto>(`conversations/${activeId}`, { signal: requestController.signal })
       .then((data) => {
         if (!mounted) return;
-        setDetail(data);
-        updateSummary(toConversationSummaryUpdate(data));
+        commitConversation(data);
       })
       .catch((err: Error) => {
-        if (!mounted) return;
-        setDetailError(err.message || t("conversations.errors.load_detail_failed"));
-        setDetail(null);
+        if (!mounted || requestController.signal.aborted) return;
+        // A live stream can still deliver a snapshot; only surface the error when nothing has
+        // populated the view yet.
+        if (!detailRef.current) {
+          setDetailError(err.message || t("conversations.errors.load_detail_failed"));
+        }
       })
       .finally(() => {
-        if (!mounted) return;
+        if (!mounted || requestController.signal.aborted) return;
         setDetailLoading(false);
       });
 
-    void sse<ConversationStreamEvent>(
-      `conversations/${activeId}/stream`,
-      {
-        onMessage: ({ event, data }) => {
-          if (!mounted) return;
+    function scheduleReconnect(attempt: number) {
+      if (!mounted) return;
+      reconnectTimer = window.setTimeout(() => {
+        reconnectTimer = undefined;
+        void connect(attempt);
+      }, streamReconnectDelay(attempt));
+    }
 
-          if (event === "error" && data.type === "error") {
-            toast.error(data.message);
-            return;
-          }
+    async function connect(attempt: number): Promise<void> {
+      if (!mounted) return;
+      const controller = new AbortController();
+      streamController = controller;
+      let receivedEvent = false;
+      let resyncRequested = false;
 
-          if (event === "snapshot" && data.type === "snapshot") {
+      await sse<ConversationStreamEvent>(
+        `conversations/${activeId}/stream`,
+        {
+          onMessage: ({ event, data }) => {
+            if (!mounted) return;
+
+            if (event === "error" && data.type === "error") {
+              toast.error(data.message);
+              return;
+            }
+
+            if (event === "snapshot" && data.type === "snapshot") {
+              receivedEvent = true;
+              useAppStore.getState().setClockOffset(data.serverTime);
+              commitConversation(data.conversation);
+              setDetailError(null);
+              setDetailLoading(false);
+              return;
+            }
+
+            if (event !== "node_update" || data.type !== "node_update") return;
+
+            receivedEvent = true;
             useAppStore.getState().setClockOffset(data.serverTime);
-            setDetail(data.conversation);
-            updateSummary(toConversationSummaryUpdate(data.conversation));
-            setDetailError(null);
-            setDetailLoading(false);
-            return;
-          }
+            const previous = detailRef.current;
+            if (!previous) return;
 
-          if (event !== "node_update" || data.type !== "node_update") return;
+            const result = applyNodeUpdate(previous, data);
+            if (result.needsResync) {
+              // A frame was missed; drop this connection so the reconnect's snapshot resyncs.
+              resyncRequested = true;
+              controller.abort();
+              return;
+            }
 
-          useAppStore.getState().setClockOffset(data.serverTime);
-          setDetail((prev) => {
-            if (!prev) return prev;
-            const next = applyNodeUpdate(prev, data);
-            if (next === prev) return prev;
-            if (prev.isGenerating !== next.isGenerating) {
+            const next = result.conversation;
+            if (next === previous) return;
+            detailRef.current = next;
+            setDetail(next);
+            if (previous.isGenerating !== next.isGenerating) {
               updateSummary(toConversationSummaryUpdate(next));
             }
-            return next;
-          });
-          setDetailError(null);
-          setDetailLoading(false);
+            setDetailError(null);
+            setDetailLoading(false);
+          },
+          onError: (streamError) => {
+            if (!mounted) return;
+            if (
+              streamError instanceof ApiError &&
+              (streamError.code === 401 || streamError.code === 403 || streamError.code === 404)
+            ) {
+              // Auth/not-found will not heal by retrying; the auth gate or the error state owns it.
+              fatalStreamError = true;
+            }
+            console.error("Conversation detail SSE error:", streamError);
+          },
         },
-        onError: (streamError) => {
-          if (!mounted) return;
-          console.error("Conversation detail SSE error:", streamError);
-        },
-      },
-      { signal: abortController.signal },
-    );
+        { signal: controller.signal },
+      );
+
+      // `sse` resolves on an unexpected close (including network loss) and on intentional abort.
+      if (!mounted || fatalStreamError) return;
+      if (controller.signal.aborted && !resyncRequested) return;
+      // A resync reconnects immediately; a stream that was healthy before dropping reconnects
+      // quickly; a stream that never produced an event backs off exponentially.
+      scheduleReconnect(resyncRequested ? 0 : receivedEvent ? 1 : attempt + 1);
+    }
+
+    void connect(0);
 
     return () => {
       mounted = false;
-      abortController.abort();
+      requestController.abort();
+      streamController?.abort();
+      window.clearTimeout(reconnectTimer);
+      reconnectTimer = undefined;
     };
   }, [activeId, resetDetail, t, updateSummary]);
 
@@ -607,6 +651,14 @@ const ConversationTimeline = React.memo(
 
       return map;
     }, [settings]);
+    const findItems = React.useMemo(
+      () =>
+        selectedNodeMessages.map(({ message }) => ({
+          id: message.id,
+          text: getMessageFindText(message),
+        })),
+      [selectedNodeMessages],
+    );
 
     return (
       <Conversation className="flex-1 min-h-0">
@@ -644,18 +696,24 @@ const ConversationTimeline = React.memo(
             activeId &&
             selectedNodeMessages.map(({ node, message }, index) => {
               const model = message.modelId ? (modelById.get(message.modelId) ?? null) : null;
+              const isLastMessage = index === selectedNodeMessages.length - 1;
+              const isStreamingMessage = isGenerating && isLastMessage;
 
               return (
                 <div
                   key={message.id}
                   id={getConversationMessageAnchorId(message.id)}
-                  className="scroll-mt-24"
+                  // Long histories: off-screen rows skip layout/paint (browser-level
+                  // virtualization) while staying in the DOM, so anchor jumps and
+                  // stick-to-bottom keep working. The tail row stays fully rendered so the
+                  // bottom height is always real while it streams.
+                  className={cn("scroll-mt-24", !isLastMessage && "conversation-message-window")}
                 >
                   <ChatMessage
                     node={node}
                     message={message}
-                    loading={isGenerating && index === selectedNodeMessages.length - 1}
-                    isLastMessage={index === selectedNodeMessages.length - 1}
+                    loading={isStreamingMessage}
+                    isLastMessage={isLastMessage}
                     assistant={assistant}
                     model={model}
                     onEdit={onEdit}
@@ -683,6 +741,10 @@ const ConversationTimeline = React.memo(
               preview: getQuickJumpPreview(message, t),
             }))}
           />
+        ) : null}
+
+        {activeId && !detailLoading && !detailError && findItems.length > 0 ? (
+          <ConversationFind key={activeId} items={findItems} />
         ) : null}
 
         <ConversationScrollButton />

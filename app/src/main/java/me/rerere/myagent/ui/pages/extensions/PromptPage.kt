@@ -99,6 +99,7 @@ import me.rerere.myagent.ui.components.ui.TagType
 import me.rerere.myagent.ui.context.LocalToaster
 import me.rerere.myagent.ui.hooks.useEditState
 import me.rerere.myagent.ui.theme.CustomColors
+import me.rerere.myagent.ui.util.movedTo
 import me.rerere.myagent.utils.plus
 import org.koin.androidx.compose.koinViewModel
 import sh.calvin.reorderable.ReorderableItem
@@ -174,10 +175,7 @@ private fun ModeInjectionTab(
     val toaster = LocalToaster.current
     val currentModeInjections by rememberUpdatedState(modeInjections)
     val reorderableState = rememberReorderableLazyListState(lazyListState) { from, to ->
-        val newList = modeInjections.toMutableList()
-        val item = newList.removeAt(from.index)
-        newList.add(to.index, item)
-        onUpdate(newList)
+        onUpdate(modeInjections.movedTo(from.index, to.index))
     }
     val editState = useEditState<PromptInjection.ModeInjection> { edited ->
         val index = modeInjections.indexOfFirst { it.id == edited.id }
@@ -586,10 +584,7 @@ private fun LorebookTab(
     val toaster = LocalToaster.current
     val currentLorebooks by rememberUpdatedState(lorebooks)
     val reorderableState = rememberReorderableLazyListState(lazyListState) { from, to ->
-        val newList = lorebooks.toMutableList()
-        val item = newList.removeAt(from.index)
-        newList.add(to.index, item)
-        onUpdate(newList)
+        onUpdate(lorebooks.movedTo(from.index, to.index))
     }
     val editState = useEditState<Lorebook> { edited ->
         val index = lorebooks.indexOfFirst { it.id == edited.id }

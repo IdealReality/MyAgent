@@ -9,11 +9,14 @@ import me.rerere.ai.ui.UIMessagePart
 /**
  * 结果直接铺在正文流里的工具名。
  *
- * 这些工具产出的内容本身就是回答（画布、图表……），折进思考链会让用户多点一次才看见，
+ * 这些工具产出的内容本身就是回答（画布、骰子结果……），折进思考链会让用户多点一次才看见，
  * 也没法像互动页面那样当场操作。列在这里的工具，其已执行的 part 不再进入 ThinkingBlock，
  * 而是作为 ContentBlock 交给 [me.rerere.myagent.ui.components.message.InlineBodyToolBlock] 渲染。
+ *
+ * `trpg_dice` 在内：骰子是跑团里唯一不可争辩的数字，模型改写点数时用户必须有对照物，
+ * 所以它必须出现在正文里而不是折叠的思考过程里。
  */
-val INLINE_BODY_TOOL_NAMES: Set<String> = setOf("canvas_render")
+val INLINE_BODY_TOOL_NAMES: Set<String> = setOf("canvas_render", "trpg_dice")
 
 sealed interface ThinkingStep {
     data class ReasoningStep(

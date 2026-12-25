@@ -25,6 +25,7 @@ import me.rerere.myagent.ui.pages.setting.SettingVM
 // P2-32 ssh hosts page
 import me.rerere.myagent.ui.pages.setting.SettingSshViewModel
 import me.rerere.myagent.ui.pages.setting.browser.SettingBrowserViewModel
+import me.rerere.myagent.ui.pages.setting.embedding.EmbeddingModelViewModel
 import me.rerere.myagent.ui.pages.setting.locallm.SettingLocalLlmViewModel
 import me.rerere.myagent.ui.pages.share.handler.ShareHandlerVM
 import me.rerere.myagent.ui.pages.translator.TranslatorVM
@@ -58,7 +59,6 @@ val viewModelModule = module {
         AssistantDetailVM(
             id = it.get(),
             settingsStore = get(),
-            memoryRepository = get(),
             filesManager = get(),
             skillManager = get(),
             workspaceRepository = get(),
@@ -87,7 +87,6 @@ val viewModelModule = module {
             context = get(),
             skillManager = get(),
             urlImporter = get(),
-            settingsStore = get(),
         )
     }
     viewModelOf(::SkillDetailVM)
@@ -121,4 +120,6 @@ val viewModelModule = module {
             hfApi = get(),
         )
     }
+
+    viewModelOf(::EmbeddingModelViewModel)
 }

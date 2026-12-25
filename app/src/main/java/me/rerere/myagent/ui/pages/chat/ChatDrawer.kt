@@ -46,6 +46,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -86,6 +87,7 @@ import me.rerere.hugeicons.stroke.Video01
 import me.rerere.hugeicons.stroke.Settings03
 import me.rerere.hugeicons.stroke.Sparkles
 import me.rerere.hugeicons.stroke.TransactionHistory
+import me.rerere.hugeicons.stroke.UserGroup
 import me.rerere.myagent.R
 import me.rerere.myagent.ui.components.ui.AppDropdownMenu
 import me.rerere.myagent.ui.components.ui.AppMenuEntry
@@ -195,6 +197,9 @@ fun ChatDrawerContent(
     var conversationToMoveFolder by remember { mutableStateOf<Conversation?>(null) }
     val folderSheetState = rememberBottomSheetState(initialValue = SheetValue.Hidden)
     var showCreateFolderDialog by remember { mutableStateOf(false) }
+    // 同桌/群聊参与者：顶栏溢出菜单之外的第二入口。抽屉里点它才符合「会话相关的开关在
+    // 会话导航旁边」的直觉，也补上了此前只能长按标题才能打开的问题。
+    var showParticipants by remember { mutableStateOf(false) }
     // 多选：长按菜单进入；底部栏批量移动到已有文件夹，或新建文件夹后直接移入。
     var selectionMode by remember { mutableStateOf(false) }
     var selectedIds by remember { mutableStateOf(emptySet<Uuid>()) }
@@ -237,10 +242,10 @@ fun ChatDrawerContent(
     // 与顶部标题点击共享，见 ChatDrawerVM.conversationToRename
     val conversationToRename by drawerVm.conversationToRename.collectAsStateWithLifecycle()
 
-    var bottomBarHeightPx by remember { mutableStateOf(0) }
+    var bottomBarHeightPx by remember { mutableIntStateOf(0) }
     val bottomBarHeight = with(LocalDensity.current) { bottomBarHeightPx.toDp() }
     // 上方功能区固定悬浮在顶部，对话列表从其下方滚过；用实测高度给列表留出顶部空间。
-    var topAreaHeightPx by remember { mutableStateOf(0) }
+    var topAreaHeightPx by remember { mutableIntStateOf(0) }
     val topAreaHeight = with(LocalDensity.current) { topAreaHeightPx.toDp() }
 
     // 画风收敛：抽屉已经是实心底板（conversationDrawerSurface），卡片上再叠一层磨砂只会
@@ -595,6 +600,15 @@ fun ChatDrawerContent(
                             label = { Text(stringResource(R.string.chat_drawer_statistics)) },
                             contentDescription = stringResource(R.string.chat_drawer_statistics),
                             onClick = { navController.navigate(Screen.Stats) },
+                        )
+
+                        DrawerAction(
+                            modifier = if (drawerCapsules) Modifier.weight(1f) else Modifier,
+                            capsule = drawerCapsules,
+                            icon = { Icon(HugeIcons.UserGroup, null) },
+                            label = { Text(stringResource(R.string.chat_page_menu_participants)) },
+                            contentDescription = stringResource(R.string.chat_page_menu_participants),
+                            onClick = { showParticipants = true },
                         )
 
                         DrawerAction(
@@ -1048,6 +1062,21 @@ fun ChatDrawerContent(
                     Text(stringResource(R.string.chat_page_cancel))
                 }
             }
+        )
+    }
+
+    // 参与者选择：与 ChatPage 顶栏菜单打开的是同一个对话框，只是从这里进入。
+    // 编辑的是「当前打开的会话」，所以读 current 而不是列表里选中的条目。
+    if (showParticipants) {
+        GroupChatParticipantsDialog(
+            assistants = settings.assistants,
+            primaryAssistantId = current.assistantId,
+            selectedIds = current.participantIds,
+            onDismiss = { showParticipants = false },
+            onConfirm = { ids ->
+                vm.updateParticipantIds(ids)
+                showParticipants = false
+            },
         )
     }
 

@@ -372,14 +372,19 @@ class FilesManager(
             emptyList()
         }
 
+        // 先一次性把该目录已登记的行读进来，再在内存里做差集。原来每发现一个磁盘文件就
+        // 查一次 getByPath —— 上传目录有几百个文件时就是几百次查询，而这条路径跑在每次
+        // 进程启动的 onCreate 上。
+        val registered = repository.listByFolder(folder).first()
+        val registeredByPath = registered.associateBy { it.relativePath }
+
         // 磁盘 -> 数据库：补录尚未登记的文件
         var inserted = 0
-        val diskRelativePaths = HashSet<String>()
+        val diskRelativePaths = HashSet<String>(diskFiles.size)
         diskFiles.forEach { file ->
             val relativePath = "${folder}/${file.name}"
             diskRelativePaths.add(relativePath)
-            val existing = repository.getByPath(relativePath)
-            if (existing == null) {
+            if (registeredByPath[relativePath] == null) {
                 val now = System.currentTimeMillis()
                 val displayName = file.name
                 val mimeType = guessMimeType(file, displayName)
@@ -400,7 +405,7 @@ class FilesManager(
 
         // 数据库 -> 磁盘：清理文件已不存在的孤儿记录
         var removed = 0
-        repository.listByFolder(folder).first().forEach { entity ->
+        registered.forEach { entity ->
             if (entity.relativePath !in diskRelativePaths && !getFile(entity).isFile) {
                 removed += repository.deleteByPath(entity.relativePath)
             }

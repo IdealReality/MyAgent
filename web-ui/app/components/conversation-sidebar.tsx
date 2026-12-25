@@ -28,6 +28,7 @@ import {
 import { useTranslation } from "react-i18next";
 
 import { InfiniteScrollArea } from "~/components/extended/infinite-scroll-area";
+import { useHorizontalWheelScroll } from "~/hooks/use-horizontal-wheel-scroll";
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
 import {
@@ -60,6 +61,7 @@ import {
   SidebarMenuAction,
   SidebarMenuButton,
   SidebarMenuItem,
+  useSidebar,
 } from "~/components/ui/sidebar";
 import { UIAvatar } from "~/components/ui/ui-avatar";
 import {
@@ -111,6 +113,10 @@ const COLOR_THEME_OPTIONS: Array<{
   {
     value: "default",
     labelKey: "color_default",
+  },
+  {
+    value: "aero",
+    labelKey: "color_aero",
   },
   {
     value: "claude",
@@ -563,7 +569,7 @@ function resolveLanguage(language: string): (typeof LANGUAGE_OPTIONS)[number]["v
 }
 
 function LanguageSwitcher() {
-  const { i18n } = useTranslation();
+  const { t, i18n } = useTranslation();
   const currentLanguage = resolveLanguage(i18n.resolvedLanguage ?? i18n.language);
   const currentOption =
     LANGUAGE_OPTIONS.find((option) => option.value === currentLanguage) ?? LANGUAGE_OPTIONS[0];
@@ -583,7 +589,7 @@ function LanguageSwitcher() {
         </Button>
       </DropdownMenuTrigger>
       <DropdownMenuContent className="w-40" side="top" align="end">
-        <DropdownMenuLabel>Language</DropdownMenuLabel>
+        <DropdownMenuLabel>{t("conversation_sidebar.language")}</DropdownMenuLabel>
         {LANGUAGE_OPTIONS.map((option) => {
           const selected = option.value === currentLanguage;
           return (
@@ -621,6 +627,7 @@ function FolderBar({
   onDelete,
 }: FolderBarProps) {
   const { t } = useTranslation();
+  const scrollRef = useHorizontalWheelScroll<HTMLDivElement>();
 
   const handleCreate = React.useCallback(() => {
     if (!onCreate) return;
@@ -664,7 +671,10 @@ function FolderBar({
   );
 
   return (
-    <div className="flex items-center gap-1.5 overflow-x-auto px-1 pb-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+    <div
+      ref={scrollRef}
+      className="flex items-center gap-1.5 overflow-x-auto px-1 pb-1.5 [scrollbar-color:var(--border)_transparent] [scrollbar-width:thin]"
+    >
       <button
         type="button"
         onClick={() => onSelect(null)}
@@ -783,6 +793,7 @@ export const ConversationSidebar = React.memo(
     onMoveToFolder,
   }: ConversationSidebarProps) => {
     const { t, i18n } = useTranslation();
+    const { isMobile, setOpenMobile } = useSidebar();
     const { theme, setTheme, colorTheme, setColorTheme, customThemeCss, setCustomThemeCss } =
       useTheme();
 
@@ -800,6 +811,25 @@ export const ConversationSidebar = React.memo(
     const CurrentThemeIcon = currentThemeOption.icon;
     const currentColorThemeOption =
       COLOR_THEME_OPTIONS.find((option) => option.value === colorTheme) ?? COLOR_THEME_OPTIONS[0];
+
+    // On mobile the sidebar is a Sheet. Selecting a conversation or starting a new one must
+    // dismiss it, otherwise the chat stays covered by the drawer after navigation.
+    const handleSelectConversation = React.useCallback(
+      (id: string) => {
+        onSelect(id);
+        if (isMobile) {
+          setOpenMobile(false);
+        }
+      },
+      [isMobile, onSelect, setOpenMobile],
+    );
+
+    const handleCreateConversation = React.useCallback(() => {
+      onCreateConversation?.();
+      if (isMobile) {
+        setOpenMobile(false);
+      }
+    }, [isMobile, onCreateConversation, setOpenMobile]);
 
     const handleCustomThemeSave = React.useCallback(
       (themeCss: CustomThemeCss) => {
@@ -870,9 +900,9 @@ export const ConversationSidebar = React.memo(
 
     const handleWebLogout = React.useCallback(() => {
       clearWebAuthToken();
-      toast.success("Web session cleared");
+      toast.success(t("web_session_cleared"));
       window.location.reload();
-    }, []);
+    }, [t]);
 
     React.useEffect(() => {
       const scrollContainer = document.getElementById("conversationScrollTarget");
@@ -914,13 +944,13 @@ export const ConversationSidebar = React.memo(
                 variant="ghost"
                 size="sm"
                 className="w-full justify-start"
-                onClick={onCreateConversation}
+                onClick={handleCreateConversation}
               >
                 <Plus className="size-4" />
                 {t("conversation_sidebar.new_conversation")}
               </Button>
 
-              <ConversationSearchButton onSelect={onSelect} />
+              <ConversationSearchButton onSelect={handleSelectConversation} />
             </div>
           </SidebarGroup>
 
@@ -990,7 +1020,7 @@ export const ConversationSidebar = React.memo(
                       isActive={item.id === activeId}
                       assistants={assistants}
                       folders={folders}
-                      onSelect={onSelect}
+                      onSelect={handleSelectConversation}
                       onPin={onPin}
                       onRegenerateTitle={onRegenerateTitle}
                       onMoveToAssistant={onMoveToAssistant}
@@ -1140,8 +1170,8 @@ export const ConversationSidebar = React.memo(
                 className="text-foreground"
                 type="button"
                 onClick={handleWebLogout}
-                aria-label="Clear web session"
-                title="Clear web session"
+                aria-label={t("conversation_sidebar.clear_web_session")}
+                title={t("conversation_sidebar.clear_web_session")}
               >
                 <LogOut className="size-4" />
               </Button>

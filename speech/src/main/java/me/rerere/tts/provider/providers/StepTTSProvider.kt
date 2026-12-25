@@ -1,6 +1,7 @@
 package me.rerere.tts.provider.providers
 
 import android.content.Context
+import me.rerere.common.http.await
 import android.util.Log
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
@@ -73,7 +74,7 @@ class StepTTSProvider : TTSProvider<TTSProviderSetting.Step> {
             .post(requestBody.toString().toRequestBody(JSON_MEDIA_TYPE))
             .build()
 
-        val response = httpClient.newCall(httpRequest).execute()
+        val response = httpClient.newCall(httpRequest).await()
         if (!response.isSuccessful) {
             // 把错误响应体读出来方便排查 (4xx 通常返回 JSON 错误信息)
             val errorBody = runCatching { response.body?.string() }.getOrNull().orEmpty()

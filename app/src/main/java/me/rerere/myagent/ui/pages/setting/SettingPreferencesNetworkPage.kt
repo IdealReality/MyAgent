@@ -50,11 +50,13 @@ import me.rerere.hugeicons.stroke.ViewOff
 import me.rerere.myagent.BuildConfig
 import me.rerere.myagent.R
 import me.rerere.myagent.data.datastore.NetworkSetting
+import me.rerere.myagent.di.FORCE_HTTP1_PREFERENCE
 import me.rerere.myagent.data.network.toProxyOrNull
 import me.rerere.myagent.ui.components.nav.BackButton
 import me.rerere.myagent.ui.components.ui.CardGroup
 import me.rerere.myagent.ui.components.ui.Switch
 import me.rerere.myagent.ui.context.LocalToaster
+import me.rerere.myagent.ui.hooks.rememberSharedPreferenceBoolean
 import me.rerere.myagent.ui.theme.CustomColors
 import me.rerere.myagent.utils.plus
 import okhttp3.OkHttpClient
@@ -97,6 +99,7 @@ fun SettingPreferencesNetworkPage(vm: SettingVM = koinViewModel()) {
     val resources = LocalResources.current
     val toaster = LocalToaster.current
     var proxyTesting by remember { mutableStateOf(false) }
+    var forceHttp1 by rememberSharedPreferenceBoolean(FORCE_HTTP1_PREFERENCE, false)
 
     fun updateUserAgent(value: String) {
         userAgent = value
@@ -359,6 +362,55 @@ fun SettingPreferencesNetworkPage(vm: SettingVM = koinViewModel()) {
                                     },
                                 )
                             }
+                        },
+                    )
+                    item(
+                        headlineContent = {
+                            Text(stringResource(R.string.setting_page_preferences_network_force_http1))
+                        },
+                        supportingContent = {
+                            Text(stringResource(R.string.setting_page_preferences_network_force_http1_desc))
+                        },
+                        trailingContent = {
+                            Switch(
+                                checked = forceHttp1,
+                                onCheckedChange = { forceHttp1 = it },
+                            )
+                        },
+                    )
+                }
+            }
+            item {
+                CardGroup(
+                    modifier = Modifier.padding(horizontal = 8.dp),
+                    title = {
+                        Text(stringResource(R.string.setting_page_preferences_network_model_downloads))
+                    },
+                ) {
+                    item(
+                        headlineContent = {
+                            Text(stringResource(R.string.setting_page_preferences_network_hf_mirror))
+                        },
+                        supportingContent = {
+                            Text(stringResource(R.string.setting_page_preferences_network_hf_mirror_desc))
+                        },
+                        trailingContent = {
+                            Switch(
+                                checked = settings.networkSetting.huggingFaceMirror,
+                                onCheckedChange = { enabled ->
+                                    vm.updateSettings { current ->
+                                        if (current.networkSetting.huggingFaceMirror == enabled) {
+                                            current
+                                        } else {
+                                            current.copy(
+                                                networkSetting = current.networkSetting.copy(
+                                                    huggingFaceMirror = enabled,
+                                                ),
+                                            )
+                                        }
+                                    }
+                                },
+                            )
                         },
                     )
                 }

@@ -214,9 +214,11 @@ private suspend fun runVideoTool(
             UIMessagePart.Text(
                 buildVideoGenErrorEnvelope(
                     "no_video_model",
-                    "No usable video model. Configure one (DashScope Wan, Volcengine Seedance, " +
-                        "MiniMax Hailuo, Zhipu CogVideoX or SiliconFlow) " +
-                        "and select it, or pass `model`.",
+                    "No usable video model. Add one from a provider's model list and select it in " +
+                        "Settings -> Video generation, or pass `model`. Any OpenAI-compatible " +
+                        "gateway exposing `/videos` works (image/video models are tagged " +
+                        "automatically), as do DashScope Wan, Volcengine Seedance, MiniMax " +
+                        "Hailuo, Zhipu CogVideoX and SiliconFlow.",
                 )
             )
         )

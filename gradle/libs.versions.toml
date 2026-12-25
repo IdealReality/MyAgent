@@ -75,14 +75,17 @@ cronUtils = "9.2.1"
 # instead (see ShizukuManager.kt).
 shizuku = "13.1.5"
 genaiPrompt = "1.0.0-beta2"
-# Pinned below 0.14.0 deliberately. 0.14.0 drops libLiteRtClGlAccelerator.so and moves
-# the GPU backend from OpenCL/GLES to Dawn/WebGPU-on-Vulkan, which Adreno 6xx rejects:
-# every CreateComputePipelines call returns VK_ERROR_UNKNOWN, the delegate keeps
-# submitting the resulting invalid command buffers, and the native execution thread
-# SIGSEGVs. That is unrecoverable from Kotlin, so the accelerator fallback cannot catch
-# it. 0.13.1 has an identical public API (same classes, same tool-calling surface,
-# getTokenCount/getBenchmarkInfo/cancelProcess all present) and a working GPU path.
-litertlm = "0.13.1"
+# LiteRT-LM 0.17.1 (deliberately NOT pinned below 0.14 any more). 0.14+ drops
+# libLiteRtClGlAccelerator.so and moves the GPU backend to Dawn/WebGPU-on-Vulkan, which
+# crashes on Adreno 6xx (VK_ERROR_UNKNOWN → SIGSEGV, unrecoverable from Kotlin). The
+# defence now lives in code, not the pin:
+#  - AcceleratorProbe.defaultForceCpu forces CPU on Google Tensor + SM8150–SM8450 SoCs;
+#  - LiteRtRuntime arms a crash marker (keyed on SDK version + model + accel) before any
+#    non-CPU load, disarms after the first token, and force-CPUes while a marker stands,
+#    so an SDK upgrade automatically re-probes GPU on every device.
+# 0.13.1 kept libLiteRtClGlAccelerator.so; 0.17.1 does not ship qnn_delegate_jni.so either,
+# so probeLiteRt's QNN probe always fails on 0.17.1 and falls through to GPU.
+litertlm = "0.17.1"
 snakeyaml = "2.6"
 # Vico — Compose-native charts, used by the statistics page's daily usage chart.
 vico = "3.3.1"
@@ -178,6 +181,8 @@ haze-glass = { module = "dev.chrisbanes.haze:haze-glass", version.ref = "haze" }
 haze-glass-material3 = { module = "dev.chrisbanes.haze:haze-glass-material3", version.ref = "haze" }
 ktor-client-core = { module = "io.ktor:ktor-client-core", version.ref = "ktor" }
 ktor-client-okhttp = { module = "io.ktor:ktor-client-okhttp", version.ref = "ktor" }
+ktor-server-test-host = { module = "io.ktor:ktor-server-test-host", version.ref = "ktor" }
+ktor-client-cio = { module = "io.ktor:ktor-client-cio", version.ref = "ktor" }
 ktor-client-content-negotiation = { module = "io.ktor:ktor-client-content-negotiation", version.ref = "ktor" }
 ktor-server-default-headers = { module = "io.ktor:ktor-server-default-headers", version.ref = "ktor" }
 ktor-server-caching-headers = { module = "io.ktor:ktor-server-caching-headers", version.ref = "ktor" }

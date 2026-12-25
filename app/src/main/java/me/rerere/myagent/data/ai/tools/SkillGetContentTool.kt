@@ -20,32 +20,25 @@ import me.rerere.myagent.data.files.SkillMetadata
  * skills surface (see [createSkillTools]) and needs no approval: it only reads disk,
  * unlike `use_skill` which loads a skill into the active turn.
  *
- * Works on disabled skills too — the user may want the LLM to show them a skill they're
- * considering enabling. The `enabled` field surfaces the current state so the LLM can
- * tell the user whether `use_skill` would work right now.
+ * Works on every installed skill — there is no enable state any more; the progressive
+ * surface makes all of them callable. A `category` field in the payload tells the model where
+ * the skill is filed.
  *
- * [enabledSkills] is the calling assistant's enabled-skills set (used only to populate
- * the `enabled` flag). [allSkills] is every skill on disk, used to build the
- * `available_skills` list in the not-found envelope. [contentReader] resolves a skill
- * name to its on-disk content — production wiring passes `SkillManager::getContent`;
+ * [allSkills] is every skill on disk, used to build the `available_skills` list in the
+ * not-found envelope and to report the skill's current category. [contentReader] resolves a
+ * skill name to its on-disk content — production wiring passes `SkillManager::getContent`;
  * JVM tests pass a tmp-dir-free fake (the narrow-seam pattern, same as `SkillSaver`).
  */
 fun skillGetContentTool(
-    enabledSkills: Set<String>,
     allSkills: List<SkillMetadata>,
     contentReader: (String) -> SkillContent?,
-    /**
-     * Skill names suppressed by a disabled group. Mirrors the [createSkillTools] filter so
-     * the `enabled` flag reported here matches what the model actually sees. Default empty.
-     */
-    disabledSkills: Set<String> = emptySet(),
 ): Tool = Tool(
     name = "skill_get_content",
     description = """
-        Show a skill's full markdown content, description, and current enabled state without
-        running it. Read-only — use this to display a skill to the user or inspect one before
-        calling use_skill. Works on disabled skills too. Returns
-        { name, description, format, source_label, enabled, content_md, args_schema,
+        Show a skill's full markdown content, description and category without loading it into
+        the turn. Read-only — use this to display a skill to the user or inspect one before
+        calling use_skill. Returns
+        { name, description, category, format, source_label, content_md, args_schema,
         license, allowed_tools, metadata } on success, or
         { error: "skill_not_found", available_skills: [...] } if the name is unknown.
         `license`, `allowed_tools` and `metadata` come from the Agent Skills frontmatter and
@@ -89,9 +82,9 @@ fun skillGetContentTool(
         val payload = buildJsonObject {
             put("name", content.name)
             put("description", content.description)
+            allSkills.firstOrNull { it.name == name }?.let { put("category", it.category) }
             content.format?.let { put("format", it) }
             content.sourceLabel?.let { put("source_label", it) }
-            put("enabled", name in enabledSkills && name !in disabledSkills)
             put("content_md", content.contentMd)
             content.argsSchema?.let { put("args_schema", it) }
             content.license?.let { put("license", it) }

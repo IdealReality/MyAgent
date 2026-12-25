@@ -24,6 +24,9 @@ class SystemPromptBuilder {
      */
     fun buildSections(
         assistantPrompt: String,
+        // 宿主身份块（[HostIdentityPrompt]）。stable 段最前：应用自己声明的事实，
+        // 先于任何用户/助手提示词，且逐轮逐字节稳定，不破坏 prompt 缓存。
+        hostIdentityPrompt: String = "",
         memoryPrompt: String = "",
         recentChatsPrompt: String = "",
         toolPrompts: List<String> = emptyList(),
@@ -42,8 +45,15 @@ class SystemPromptBuilder {
         // 插件 before_turn 钩子的输出。归入 volatile 段：钩子可以是动态的（当前时间、
         // 状态摘要），放进 stable 前缀会把 prompt 缓存每轮打掉。
         pluginHookPrompt: String = "",
+        // 「现在」块（[TimeContextPrompt]）：每分钟都变，只能进 volatile 段。
+        // 放在 volatile 最后 —— recency 优先级，模型对末段最敏感。
+        timePrompt: String = "",
     ): Pair<String, String> {
         val stable = buildString {
+            if (hostIdentityPrompt.isNotBlank()) {
+                append(hostIdentityPrompt)
+                if (assistantPrompt.isNotBlank()) appendLine().appendLine()
+            }
             if (assistantPrompt.isNotBlank()) append(assistantPrompt)
             if (renderCapabilityPrompt.isNotBlank()) {
                 if (isNotEmpty()) appendLine()
@@ -85,6 +95,10 @@ class SystemPromptBuilder {
                 if (isNotEmpty()) appendLine()
                 append(pluginHookPrompt)
             }
+            if (timePrompt.isNotBlank()) {
+                if (isNotEmpty()) appendLine()
+                append(timePrompt)
+            }
         }.trim()
 
         return stable to volatile
@@ -101,7 +115,12 @@ class SystemPromptBuilder {
         policyPrompt: String = "",
     ): String {
         val (stable, volatile) = buildSections(
-            assistantPrompt, memoryPrompt, recentChatsPrompt, toolPrompts, systemAddendum, policyPrompt
+            assistantPrompt = assistantPrompt,
+            memoryPrompt = memoryPrompt,
+            recentChatsPrompt = recentChatsPrompt,
+            toolPrompts = toolPrompts,
+            systemAddendum = systemAddendum,
+            policyPrompt = policyPrompt,
         )
         return listOf(stable, volatile).filter { it.isNotBlank() }.joinToString("\n")
     }

@@ -1,7 +1,95 @@
 {
-  "version": 1,
-  "updated_at": "2026-10-16",
+  "version": 2,
+  "updated_at": "2026-11-12",
   "skills": [
+    {
+      "name": "agent-core",
+      "title": "Agent Core (capability map)",
+      "description": "What this phone-side agent can do, how the tool groups are organised, and the rules that keep a long run on track. Auto-loaded into every turn; ships a full TOOLS.md index.",
+      "category": "core",
+      "license": "Apache-2.0",
+      "size_kb": 16,
+      "runtime": "any",
+      "source_url": null,
+      "is_bundled": true
+    },
+    {
+      "name": "autonomous-agent",
+      "title": "Autonomous Operation",
+      "description": "Doctrine for work that outlives one turn: write-ahead state, evidence before claiming done, a learning log, guardrails against drift.",
+      "category": "core",
+      "license": "Apache-2.0",
+      "size_kb": 4,
+      "runtime": "any",
+      "source_url": null,
+      "is_bundled": true
+    },
+    {
+      "name": "remote-dev",
+      "title": "Remote Development",
+      "description": "SSH exec and SFTP, remote LSP diagnostics and renames, DAP debugging, MCP servers living on the host.",
+      "category": "development",
+      "license": "Apache-2.0",
+      "size_kb": 4,
+      "runtime": "any",
+      "source_url": null,
+      "is_bundled": true
+    },
+    {
+      "name": "device-automation",
+      "title": "Device Automation",
+      "description": "Drive Android apps through accessibility: read the window tree, find and click nodes, type into fields, plus off-screen virtual displays and the agent keyboard.",
+      "category": "automation",
+      "license": "Apache-2.0",
+      "size_kb": 4,
+      "runtime": "any",
+      "source_url": null,
+      "is_bundled": true
+    },
+    {
+      "name": "long-run-governance",
+      "title": "Long-Run Governance",
+      "description": "Keep a multi-hour run alive and affordable: on-demand tool exposure, context compaction, result budgets, delegation, detached jobs.",
+      "category": "governance",
+      "license": "Apache-2.0",
+      "size_kb": 5,
+      "runtime": "any",
+      "source_url": null,
+      "is_bundled": true
+    },
+    {
+      "name": "agent-assets",
+      "title": "Reusable Assets",
+      "description": "Turn work into assets: author and install skills, build experts and workflows, keep hot/cold memory, extend the app with QuickJS plugins.",
+      "category": "assets",
+      "license": "Apache-2.0",
+      "size_kb": 5,
+      "runtime": "any",
+      "source_url": null,
+      "is_bundled": true
+    },
+    {
+      "name": "notifications-messaging",
+      "title": "Notifications & Messaging",
+      "description": "Act on device notifications, run the Telegram bot as a remote channel, and hand SMS/mail/calendar drafts to the user.",
+      "category": "messaging",
+      "license": "Apache-2.0",
+      "size_kb": 4,
+      "runtime": "any",
+      "source_url": null,
+      "is_bundled": true
+    },
+    {
+      "name": "media-generation",
+      "title": "Media Generation",
+      "description": "Image generation and editing, asynchronous video jobs, TTS/STT and voice-note transcription, canvas surfaces.",
+      "category": "media",
+      "license": "Apache-2.0",
+      "size_kb": 4,
+      "runtime": "any",
+      "source_url": null,
+      "is_bundled": true
+    },
     {
       "name": "auto-reply",
       "title": "Auto-reply",

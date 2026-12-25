@@ -33,6 +33,12 @@ data class WebServerState(
     val hostname: String? = null,
     val address: String? = null,
     val error: String? = null,
+    /**
+     * True when [localhostOnly] was forced on because no access password is set: without one every
+     * route would be unauthenticated, so the server may not listen on all interfaces. The UI
+     * renders this as a warning (it is not an error — the server is running).
+     */
+    val loopbackForcedForSecurity: Boolean = false,
     // Identifies which start() attempt produced this state. StateFlow only keeps the
     // latest value, so a collector sharing a dispatcher with the writer can miss an
     // intermediate emission entirely (see WebServerService.shouldStopOnError); comparing
@@ -75,13 +81,21 @@ class WebServerManager(
         val startId = ++nextStartId
 
         appScope.launch {
-            // 仅本机模式绑定回环地址
-            val host = if (localhostOnly) HOST_LOOPBACK else HOST_ALL_INTERFACES
+            // An unauthenticated server must not be reachable from the LAN: jwt off (or no
+            // password) leaves every route — file reads, settings, chat — open to anyone on the
+            // same network, and the DataStore holding the API keys is one file read away. Asking
+            // for all interfaces without a password therefore binds loopback only.
+            val settings = settingsStore.settingsFlow.value
+            val hasAuth = settings.webServerJwtEnabled && settings.webServerAccessPassword.isNotBlank()
+            val exposedWithoutAuth = !localhostOnly && !hasAuth
+            val bindLocalhostOnly = localhostOnly || exposedWithoutAuth
+            val host = if (bindLocalhostOnly) HOST_LOOPBACK else HOST_ALL_INTERFACES
             val baseState = WebServerState(
                 port = port,
                 serviceName = serviceName,
-                localhostOnly = localhostOnly,
-                startId = startId
+                localhostOnly = bindLocalhostOnly,
+                startId = startId,
+                loopbackForcedForSecurity = exposedWithoutAuth,
             )
             try {
                 _state.value = _state.value.copy(isLoading = true, startId = startId)
@@ -100,7 +114,7 @@ class WebServerManager(
 
                 _state.value = baseState.copy(isRunning = true)
                 // 仅局域网模式注册 mDNS
-                if (!localhostOnly) {
+                if (!bindLocalhostOnly) {
                     runCatching {
                         nsdRegistrar.register(
                             port = port,
@@ -132,22 +146,30 @@ class WebServerManager(
     fun stop() {
         _state.value =
             _state.value.copy(isRunning = false, isLoading = true, hostname = null, address = null, error = null)
-        appScope.launch {
-            try {
-                Log.i(TAG, "Stopping web server")
-                server?.stop(1000, 2000)
-                server = null
-                runCatching {
-                    nsdRegistrar.unregister()
-                }.onFailure {
-                    Log.w(TAG, "NSD unregister failed", it)
-                }
-                _state.value = _state.value.copy(isLoading = false)
-                Log.i(TAG, "Web server stopped")
-            } catch (e: Exception) {
-                Log.e(TAG, "Failed to stop web server", e)
-                _state.value = _state.value.copy(isLoading = false, error = e.message)
+        appScope.launch { stopNow() }
+    }
+
+    /**
+     * The blocking half of [stop]. [restart] must await this rather than call `stop()`:
+     * `stop()` only *schedules* the shutdown, so the following `start()` still saw a non-null
+     * server and its `if (server != null) return` made restart a guaranteed shutdown — the
+     * port/name/password change appeared to apply only after a manual second start.
+     */
+    private suspend fun stopNow() {
+        try {
+            Log.i(TAG, "Stopping web server")
+            server?.stop(1000, 2000)
+            server = null
+            runCatching {
+                nsdRegistrar.unregister()
+            }.onFailure {
+                Log.w(TAG, "NSD unregister failed", it)
             }
+            _state.value = _state.value.copy(isLoading = false)
+            Log.i(TAG, "Web server stopped")
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to stop web server", e)
+            _state.value = _state.value.copy(isLoading = false, error = e.message)
         }
     }
 
@@ -156,8 +178,12 @@ class WebServerManager(
         serviceName: String = _state.value.serviceName,
         localhostOnly: Boolean = _state.value.localhostOnly
     ) {
-        stop()
-        start(port, serviceName, localhostOnly)
+        _state.value =
+            _state.value.copy(isRunning = false, isLoading = true, hostname = null, address = null, error = null)
+        appScope.launch {
+            stopNow()
+            start(port, serviceName, localhostOnly)
+        }
     }
 
     private fun isPortAvailable(port: Int): Boolean {

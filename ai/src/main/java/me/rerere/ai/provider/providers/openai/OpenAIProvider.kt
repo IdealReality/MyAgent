@@ -25,6 +25,7 @@ import me.rerere.ai.provider.ImageGenerationParams
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.Provider
 import me.rerere.ai.provider.ProviderSetting
+import me.rerere.ai.provider.endpointUrl
 import me.rerere.ai.provider.TextGenerationResult
 import me.rerere.ai.provider.TextGenerationParams
 import me.rerere.ai.provider.VideoGenerationParams
@@ -43,6 +44,7 @@ import me.rerere.ai.util.withEndpointFailover
 import me.rerere.ai.util.mergeCustomBody
 import me.rerere.ai.util.mergeCustomHeaders
 import me.rerere.ai.util.toHeaders
+import me.rerere.common.android.Logging
 import me.rerere.common.http.await
 import me.rerere.common.http.getByKey
 import okhttp3.MultipartBody
@@ -107,9 +109,9 @@ class OpenAIProvider(
             // OpenRouter's /models returns text-output models only by default, which hides the
             // image-only models (FLUX, Recraft, Seedream, ...). Ask for text and image explicitly.
             val modelsUrl = if (providerSetting.baseUrl.contains("openrouter.ai")) {
-                "${providerSetting.baseUrl}/models?output_modalities=text,image"
+                endpointUrl(providerSetting.baseUrl, "/models?output_modalities=text,image")
             } else {
-                "${providerSetting.baseUrl}/models"
+                endpointUrl(providerSetting.baseUrl, "/models")
             }
             val request = Request.Builder()
                 .url(modelsUrl)
@@ -176,7 +178,7 @@ class OpenAIProvider(
         val url = if (providerSetting.balanceOption.apiPath.startsWith("http")) {
             providerSetting.balanceOption.apiPath
         } else {
-            "${providerSetting.baseUrl}${providerSetting.balanceOption.apiPath}"
+            endpointUrl(providerSetting.baseUrl, providerSetting.balanceOption.apiPath)
         }
         val request = Request.Builder()
             .url(url)
@@ -328,7 +330,9 @@ class OpenAIProvider(
                 .mergeCustomBody(params.customBody)
         )
 
-        Log.i(TAG, "generateImage: $requestBody")
+        if (Logging.isDebugLoggingEnabled()) {
+            Log.i(TAG, "generateImage: $requestBody")
+        }
 
         val fallbackKey = gatewayChatImageKey(providerSetting, params.model.modelId)
 
@@ -344,7 +348,7 @@ class OpenAIProvider(
         }
 
         val request = Request.Builder()
-            .url("${providerSetting.baseUrl}/images/generations")
+            .url(providerSetting.urlFor("/images/generations"))
             .headers(providerSetting.mergeCustomHeaders(params.customHeaders))
             .addHeader("Authorization", "Bearer $key")
             .addHeader("Content-Type", "application/json")
@@ -461,7 +465,7 @@ class OpenAIProvider(
             .build()
 
         val submitResponse = client.newCall(submitRequest).await()
-        val submitText = submitResponse.body?.string().orEmpty()
+        val submitText = submitResponse.body.string()
         if (!submitResponse.isSuccessful) {
             throw DashScopeSubmitRejected(
                 message = "Failed to submit image task: ${submitResponse.code} $submitText",
@@ -502,7 +506,7 @@ class OpenAIProvider(
         repeat(DASHSCOPE_POLL_ATTEMPTS) {
             delay(DASHSCOPE_POLL_INTERVAL_MS)
             val pollResponse = client.newCall(taskRequest).await()
-            val pollText = pollResponse.body?.string().orEmpty()
+            val pollText = pollResponse.body.string()
             if (!pollResponse.isSuccessful) {
                 error("Failed to poll image task $taskId: ${pollResponse.code} $pollText")
             }
@@ -546,7 +550,7 @@ class OpenAIProvider(
         ).mergeCustomBody(params.customBody)
 
         val request = Request.Builder()
-            .url("${providerSetting.baseUrl}/images")
+            .url(providerSetting.urlFor("/images"))
             .headers(params.customHeaders.toHeaders())
             .addHeader("Authorization", "Bearer $key")
             .addHeader("Content-Type", "application/json")
@@ -576,7 +580,7 @@ class OpenAIProvider(
         ).mergeCustomBody(params.customBody)
 
         val request = Request.Builder()
-            .url("${providerSetting.baseUrl}${providerSetting.chatCompletionsPath}")
+            .url(providerSetting.urlFor(ProviderSetting.OpenAI.CHAT_COMPLETIONS_PATH))
             .headers(params.customHeaders.toHeaders())
             .addHeader("Authorization", "Bearer $key")
             .addHeader("Content-Type", "application/json")
@@ -607,7 +611,7 @@ class OpenAIProvider(
         ).mergeCustomBody(params.customBody)
 
         val request = Request.Builder()
-            .url("${providerSetting.baseUrl}${providerSetting.chatCompletionsPath}")
+            .url(providerSetting.urlFor(ProviderSetting.OpenAI.CHAT_COMPLETIONS_PATH))
             .headers(params.customHeaders.toHeaders())
             .addHeader("Authorization", "Bearer $key")
             .addHeader("Content-Type", "application/json")
@@ -755,7 +759,7 @@ class OpenAIProvider(
         }
 
         val request = Request.Builder()
-            .url("${providerSetting.baseUrl}/images/edits")
+            .url(providerSetting.urlFor("/images/edits"))
             .headers(providerSetting.mergeCustomHeaders(params.customHeaders))
             .addHeader("Authorization", "Bearer $key")
             .post(bodyBuilder.build())
@@ -764,23 +768,36 @@ class OpenAIProvider(
 
         val items = withContext(Dispatchers.IO) {
             val response = client.newCall(request).await()
-            if (!response.isSuccessful) {
-                error("Failed to edit image: ${response.code} ${response.body?.string()}")
+            val bodyStr = response.body.string()
+            if (!response.isSuccessful && shouldFallbackToChatImageEndpoint(response.code, bodyStr)) {
+                Log.i(
+                    TAG,
+                    "no /images/edits on this gateway (${response.code}); " +
+                        "falling back to chat-completions edit: $bodyStr",
+                )
+                gatewayChatImageFallbacks[fallbackKey] = true
+                return@withContext chatEditFallback()
             }
-            parseImageResponse(response.body.string())
+            if (!response.isSuccessful) {
+                error("Failed to edit image: ${response.code} $bodyStr")
+            }
+            parseImageResponse(bodyStr)
         }
 
         items.forEach { emit(it) }
     }
 
     /**
-     * Text-to-video for the OpenAI-compatible provider. Five families are wired, all driven on
-     * their vendor's **native** async task API rather than the OpenAI surface: DashScope Wan
+     * Text-to-video for the OpenAI-compatible provider.
+     *
+     * Five vendors are driven on their own **native** async task API: DashScope Wan
      * ([DashScopeVideoRequest]), Volcengine Ark / BytePlus Seedance ([VolcengineVideoRequest]),
      * MiniMax Hailuo ([MiniMaxVideoRequest]), Zhipu CogVideoX ([ZhipuVideoRequest]) and
-     * SiliconFlow ([SiliconFlowVideoRequest]). The base URL's host picks the family; any other host
-     * refuses with a clear message, and the tool layer turns that failure into a structured
-     * envelope instead of an opaque `tool_failed`.
+     * SiliconFlow ([SiliconFlowVideoRequest]).
+     *
+     * Every other host — including a self-hosted gateway — uses the standard OpenAI video
+     * surface (`POST /videos` → `GET /videos/{id}` → `GET /videos/{id}/content`), so a single
+     * base URL can serve chat, images and video without a per-vendor entry.
      */
     override suspend fun generateVideo(
         providerSetting: ProviderSetting,
@@ -896,7 +913,7 @@ class OpenAIProvider(
             .build()
 
         val submitResponse = client.newCall(submitRequest).await()
-        val submitText = submitResponse.body?.string().orEmpty()
+        val submitText = submitResponse.body.string()
         if (!submitResponse.isSuccessful) {
             error("Failed to submit DashScope video task: ${submitResponse.code} $submitText")
         }
@@ -912,7 +929,7 @@ class OpenAIProvider(
         repeat(DASHSCOPE_VIDEO_POLL_ATTEMPTS) {
             delay(DASHSCOPE_VIDEO_POLL_INTERVAL_MS)
             val pollResponse = client.newCall(pollRequest).await()
-            val pollText = pollResponse.body?.string().orEmpty()
+            val pollText = pollResponse.body.string()
             if (!pollResponse.isSuccessful) {
                 error("Failed to poll DashScope video task $taskId: ${pollResponse.code} $pollText")
             }
@@ -963,7 +980,7 @@ class OpenAIProvider(
             .build()
 
         val createResponse = client.newCall(createRequest).await()
-        val createText = createResponse.body?.string().orEmpty()
+        val createText = createResponse.body.string()
         if (!createResponse.isSuccessful) {
             error(
                 "Failed to create Volcengine video task: ${createResponse.code} " +
@@ -982,7 +999,7 @@ class OpenAIProvider(
         repeat(VOLCENGINE_VIDEO_POLL_ATTEMPTS) {
             delay(VOLCENGINE_VIDEO_POLL_INTERVAL_MS)
             val pollResponse = client.newCall(pollRequest).await()
-            val pollText = pollResponse.body?.string().orEmpty()
+            val pollText = pollResponse.body.string()
             if (!pollResponse.isSuccessful) {
                 error("Failed to poll Volcengine video task $taskId: ${pollResponse.code} $pollText")
             }
@@ -1399,7 +1416,7 @@ class OpenAIProvider(
     /** Runs [request] and returns its body, turning a non-2xx answer into a labelled error. */
     private suspend fun executeText(request: Request, label: String): String {
         val response = client.newCall(request).await()
-        val text = response.body?.string().orEmpty()
+        val text = response.body.string()
         if (!response.isSuccessful) {
             error("Failed to $label: ${response.code} $text")
         }
@@ -1528,7 +1545,7 @@ class OpenAIProvider(
             .build()
 
         val submitResponse = client.newCall(submitRequest).await()
-        val submitText = submitResponse.body?.string().orEmpty()
+        val submitText = submitResponse.body.string()
         if (!submitResponse.isSuccessful) {
             throw DashScopeSubmitRejected(
                 message = "Failed to submit image edit: ${submitResponse.code} $submitText",

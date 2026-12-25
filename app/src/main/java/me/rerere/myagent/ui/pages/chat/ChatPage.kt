@@ -3,9 +3,11 @@ package me.rerere.myagent.ui.pages.chat
 import android.net.Uri
 import android.os.Build
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.LocalActivity
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -41,6 +43,7 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -64,17 +67,23 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.LocalViewModelStoreOwner
 import com.dokar.sonner.ToastType
 import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.hazeSource
 import dev.chrisbanes.haze.rememberHazeState
+import me.rerere.myagent.ui.components.ui.AppDropdownMenu
+import me.rerere.myagent.ui.components.ui.AppMenuEntry
 import me.rerere.myagent.ui.components.ui.PushDrawerContent
+import me.rerere.myagent.ui.components.ui.RikkaConfirmDialog
 import me.rerere.myagent.ui.components.ui.conversationDrawerWidthFor
 import me.rerere.myagent.ui.theme.LocalDarkMode
 import me.rerere.myagent.ui.theme.Motion
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import me.rerere.ai.provider.BuiltInTools
@@ -83,11 +92,14 @@ import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Cancel01
+import me.rerere.hugeicons.stroke.DiceFaces01
 import me.rerere.hugeicons.stroke.Image02
 import me.rerere.hugeicons.stroke.LanguageCircle
 import me.rerere.hugeicons.stroke.LeftToRightListBullet
 import me.rerere.hugeicons.stroke.Menu03
 import me.rerere.hugeicons.stroke.MessageAdd01
+import me.rerere.hugeicons.stroke.MoreHorizontal
+import me.rerere.hugeicons.stroke.UserGroup
 import me.rerere.hugeicons.stroke.Video01
 import me.rerere.myagent.R
 import me.rerere.myagent.costguards.TokenBudgetTracker
@@ -149,6 +161,10 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
     val currentChatModel by vm.currentChatModel.collectAsStateWithLifecycle()
     val enableWebSearch by vm.enableWebSearch.collectAsStateWithLifecycle()
     val errors by vm.errors.collectAsStateWithLifecycle()
+    val turnNotices by vm.turnNotices.collectAsStateWithLifecycle()
+    val turnNoticesForConversation = remember(turnNotices, conversation.id) {
+        turnNotices.filter { it.conversationId == conversation.id }
+    }
     // U4 — the sub-agent registry is not collected anywhere in the UI today, so a parent turn that
     // dispatched background work had no live signal at all. Fold it into the status line the chat
     // already shows instead of adding a second surface.
@@ -164,8 +180,12 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
 
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
     // 与抽屉共享同一个 activity 级 ChatDrawerVM，返回键才能先退出多选而不是关掉抽屉。
-    val activity = LocalContext.current as ComponentActivity
-    val drawerVm: ChatDrawerVM = koinViewModel(viewModelStoreOwner = activity)
+    // koinViewModel needs a ViewModelStoreOwner; LocalActivity is typed as Activity, which does
+    // not implement it, so ask Compose for the owner directly.
+    val viewModelStoreOwner = requireNotNull(LocalViewModelStoreOwner.current) {
+        "ChatPage needs a ViewModelStoreOwner host"
+    }
+    val drawerVm: ChatDrawerVM = koinViewModel(viewModelStoreOwner = viewModelStoreOwner)
     val multiSelectActive by drawerVm.multiSelectActive.collectAsStateWithLifecycle()
     // Shared Haze state between the chat page and the drawer: the page marks its background +
     // message list as the blur source (hazeSource), so the drawer's glass panel refracts the
@@ -215,39 +235,45 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
         if (files.isNotEmpty()) {
             // Pair each source URI with its copied local file. createChatFilesByContents may
             // skip failures, so zip by successful copies in order rather than assuming 1:1.
-            val localFiles = filesManager.createChatFilesByContents(files)
-            val parts = buildList {
-                // Best-effort: walk sources and locals in parallel when counts match; otherwise
-                // classify each local file from its on-disk name.
-                if (localFiles.size == files.size) {
-                    localFiles.forEachIndexed { index, local ->
-                        val source = files[index]
-                        val fileName = filesManager.getFileNameFromUri(source)
-                            ?: local.lastPathSegment
-                            ?: "file"
-                        val mime = filesManager.getFileMimeType(source)
-                            ?: guessMimeFromFileName(fileName)
-                            ?: "application/octet-stream"
-                        add(
-                            classifyChatAttachment(fileName, mime).toMessagePart(
-                                localUri = local.toString(),
-                                fileName = fileName,
-                                mime = mime,
+            //
+            // The copy is blocking file IO (openInputStream + copyTo); running it on the
+            // composition dispatcher froze the first frame — and could ANR — when a batch of
+            // large attachments was shared in.
+            val parts = withContext(Dispatchers.IO) {
+                val localFiles = filesManager.createChatFilesByContents(files)
+                buildList {
+                    // Best-effort: walk sources and locals in parallel when counts match; otherwise
+                    // classify each local file from its on-disk name.
+                    if (localFiles.size == files.size) {
+                        localFiles.forEachIndexed { index, local ->
+                            val source = files[index]
+                            val fileName = filesManager.getFileNameFromUri(source)
+                                ?: local.lastPathSegment
+                                ?: "file"
+                            val mime = filesManager.getFileMimeType(source)
+                                ?: guessMimeFromFileName(fileName)
+                                ?: "application/octet-stream"
+                            add(
+                                classifyChatAttachment(fileName, mime).toMessagePart(
+                                    localUri = local.toString(),
+                                    fileName = fileName,
+                                    mime = mime,
+                                )
                             )
-                        )
-                    }
-                } else {
-                    localFiles.forEach { local ->
-                        val fileName = local.lastPathSegment ?: "file"
-                        val mime = guessMimeFromFileName(fileName)
-                            ?: "application/octet-stream"
-                        add(
-                            classifyChatAttachment(fileName, mime).toMessagePart(
-                                localUri = local.toString(),
-                                fileName = fileName,
-                                mime = mime,
+                        }
+                    } else {
+                        localFiles.forEach { local ->
+                            val fileName = local.lastPathSegment ?: "file"
+                            val mime = guessMimeFromFileName(fileName)
+                                ?: "application/octet-stream"
+                            add(
+                                classifyChatAttachment(fileName, mime).toMessagePart(
+                                    localUri = local.toString(),
+                                    fileName = fileName,
+                                    mime = mime,
+                                )
                             )
-                        )
+                        }
                     }
                 }
             }
@@ -311,6 +337,8 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
                     errors = errors,
                     onDismissError = { vm.dismissError(it) },
                     onClearAllErrors = { vm.clearAllErrors() },
+                    turnNotices = turnNoticesForConversation,
+                    onDismissTurnNotice = { vm.dismissTurnNotice(it) },
                 )
             }
         }
@@ -356,6 +384,8 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
                     errors = errors,
                     onDismissError = { vm.dismissError(it) },
                     onClearAllErrors = { vm.clearAllErrors() },
+                    turnNotices = turnNoticesForConversation,
+                    onDismissTurnNotice = { vm.dismissTurnNotice(it) },
                 )
                 }
             }
@@ -424,6 +454,8 @@ private fun ChatPageContent(
     errors: List<ChatError>,
     onDismissError: (Uuid) -> Unit,
     onClearAllErrors: () -> Unit,
+    turnNotices: List<me.rerere.myagent.service.ChatService.TurnNotice> = emptyList(),
+    onDismissTurnNotice: (Uuid) -> Unit = {},
 ) {
     val scope = rememberCoroutineScope()
     val toaster = LocalToaster.current
@@ -439,6 +471,34 @@ private fun ChatPageContent(
     var previewMode by rememberSaveable { mutableStateOf(false) }
     val assistant = setting.getCurrentAssistant()
     var showFilesSheet by remember { mutableStateOf(false) }
+    var showTrpgSheet by remember { mutableStateOf(false) }
+    var showParticipants by remember { mutableStateOf(false) }
+    // 编辑提交后是否重算后续。只有存在后续节点才值得问；重算会删掉它们，所以必须显式确认
+    // （见 ChatService.regenerateAfterMessage 的注释）。
+    var pendingRegenerateAfterEdit by remember { mutableStateOf<Uuid?>(null) }
+    fun submitEdit(parts: List<UIMessagePart>, messageId: Uuid) {
+        vm.handleMessageEdit(parts = parts, messageId = messageId)
+        val index = conversation.messageNodes.indexOfFirst { node ->
+            node.messages.any { it.id == messageId }
+        }
+        if (index >= 0 && index < conversation.messageNodes.lastIndex) {
+            pendingRegenerateAfterEdit = messageId
+        }
+    }
+    pendingRegenerateAfterEdit?.let { editedMessageId ->
+        RikkaConfirmDialog(
+            show = true,
+            title = stringResource(R.string.chat_edit_regenerate_title),
+            text = { Text(stringResource(R.string.chat_edit_regenerate_message)) },
+            confirmText = stringResource(R.string.chat_edit_regenerate_confirm),
+            dismissText = stringResource(R.string.chat_edit_regenerate_keep),
+            onConfirm = {
+                pendingRegenerateAfterEdit = null
+                vm.regenerateAfterMessage(editedMessageId)
+            },
+            onDismiss = { pendingRegenerateAfterEdit = null },
+        )
+    }
     val attachmentPickerActions = rememberChatAttachmentPickerActions(
         inputState = inputState,
         setting = setting,
@@ -584,7 +644,7 @@ private fun ChatPageContent(
                             return@ChatInput
                         }
                         if (inputState.isEditing()) {
-                            vm.handleMessageEdit(
+                            submitEdit(
                                 parts = inputState.getContents(),
                                 messageId = inputState.editingMessage!!,
                             )
@@ -599,7 +659,7 @@ private fun ChatPageContent(
                     },
                     onLongSendClick = {
                         if (inputState.isEditing()) {
-                            vm.handleMessageEdit(
+                            submitEdit(
                                 parts = inputState.getContents(),
                                 messageId = inputState.editingMessage!!,
                             )
@@ -659,7 +719,7 @@ private fun ChatPageContent(
             // The title bar rides above the message list, so its measured height is what the list
             // has to stay clear of at rest; the rest of the inset becomes content padding, which is
             // what lets messages scroll underneath the bar.
-            var topBarHeightPx by remember { mutableStateOf(0) }
+            var topBarHeightPx by remember { mutableIntStateOf(0) }
             val topBarHeight = with(LocalDensity.current) { topBarHeightPx.toDp() }
             val layoutDirection = LocalLayoutDirection.current
             val listInset = PaddingValues(
@@ -689,6 +749,8 @@ private fun ChatPageContent(
                     errors = errors,
                     onDismissError = onDismissError,
                     onClearAllErrors = onClearAllErrors,
+                    turnNotices = turnNotices,
+                    onDismissTurnNotice = onDismissTurnNotice,
                     onRegenerate = {
                         vm.regenerateAtMessage(it)
                     },
@@ -710,16 +772,7 @@ private fun ChatPageContent(
                         }
                     },
                     onUpdateMessage = { newNode ->
-                        vm.updateConversation(
-                            conversation.copy(
-                                messageNodes = conversation.messageNodes.map { node ->
-                                    if (node.id == newNode.id) {
-                                        newNode
-                                    } else {
-                                        node
-                                    }
-                                }
-                            ))
+                        vm.updateMessageNode(newNode)
                         vm.saveConversationAsync()
                     },
                     onClickSuggestion = { suggestion ->
@@ -751,7 +804,7 @@ private fun ChatPageContent(
                         vm.toggleMessageFavorite(node)
                     },
                     onConversationSystemPromptChange = { newPrompt ->
-                        vm.updateConversation(conversation.copy(customSystemPrompt = newPrompt))
+                        vm.updateCustomSystemPrompt(newPrompt)
                         vm.saveConversationAsync()
                     },
                 )
@@ -850,6 +903,8 @@ private fun ChatPageContent(
                                 onClickMenu = { previewMode = !previewMode },
                                 onNewChat = { navigateToChatPage(navController) },
                                 onOpenTool = openChatTool,
+                                onOpenTrpgState = { showTrpgSheet = true },
+                                onEditParticipants = { showParticipants = true },
                             )
                         }
                     } else TopBar(
@@ -865,6 +920,8 @@ private fun ChatPageContent(
                             navigateToChatPage(navController)
                         },
                         onOpenTool = openChatTool,
+                        onOpenTrpgState = { showTrpgSheet = true },
+                        onEditParticipants = { showParticipants = true },
                         onClickMenu = {
                             previewMode = !previewMode
                         },
@@ -883,6 +940,26 @@ private fun ChatPageContent(
                 attachmentPickerActions = attachmentPickerActions,
                 onStartVoiceMode = onStartVoiceMode,
                 onDismiss = { showFilesSheet = false },
+            )
+        }
+
+        if (showTrpgSheet) {
+            TrpgStateSheet(
+                assistant = assistant,
+                onDismissRequest = { showTrpgSheet = false },
+            )
+        }
+
+        if (showParticipants) {
+            GroupChatParticipantsDialog(
+                assistants = setting.assistants,
+                primaryAssistantId = conversation.assistantId,
+                selectedIds = conversation.participantIds,
+                onDismiss = { showParticipants = false },
+                onConfirm = { ids ->
+                    vm.updateParticipantIds(ids)
+                    showParticipants = false
+                },
             )
         }
     }
@@ -935,8 +1012,10 @@ private fun ChatFilesPickerSheet(
                     )
                 )
             },
-            onUpdateConversation = {
-                vm.updateConversation(it)
+            onUpdateConversation = { updated ->
+                // The picker only ever changes workspaceCwd; applying the field to the live
+                // state keeps a streaming turn's tokens from being reverted by this snapshot.
+                vm.updateWorkspaceCwd(updated.workspaceCwd)
                 vm.saveConversationAsync()
             },
             showInjectionSheet = showInjectionSheet,
@@ -977,12 +1056,70 @@ private fun TopBar(
     onClickMenu: () -> Unit,
     onNewChat: () -> Unit,
     onOpenTool: (ChatToolEntry) -> Unit,
+    onOpenTrpgState: () -> Unit,
+    onEditParticipants: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     val toaster = LocalToaster.current
-    // 与抽屉的 Rename 菜单项共享同一个重命名对话框状态，见 ChatDrawerVM.conversationToRename
-    val activity = LocalContext.current as ComponentActivity
-    val drawerVm: ChatDrawerVM = koinViewModel(viewModelStoreOwner = activity)
+    // koinViewModel needs a ViewModelStoreOwner; LocalActivity is typed as Activity, which does
+    // not implement it, so ask Compose for the owner directly.
+    val viewModelStoreOwner = requireNotNull(LocalViewModelStoreOwner.current) {
+        "ChatPage needs a ViewModelStoreOwner host"
+    }
+    val drawerVm: ChatDrawerVM = koinViewModel(viewModelStoreOwner = viewModelStoreOwner)
+
+    // 顶栏只留「看消息列表 / 开新会话」两个高频动作，其余动作收进溢出菜单：
+    // 原来 5~6 个圆形按钮并排，标题被挤到只剩十来个字，窄屏上还会压到状态栏图标。
+    // 参与者（群聊同桌）也落在菜单里 —— 它此前只能靠长按标题发现，等于没有入口。
+    var overflowExpanded by remember { mutableStateOf(false) }
+    val trpgStateInjection = settings.getCurrentAssistant().trpgStateInjection
+    val moreLabel = stringResource(R.string.chat_page_menu_more)
+    val overflowItems = listOfNotNull(
+        AppMenuEntry(
+            text = stringResource(R.string.chat_page_menu_participants),
+            icon = HugeIcons.UserGroup,
+            onClick = {
+                overflowExpanded = false
+                onEditParticipants()
+            },
+        ),
+        if (trpgStateInjection) {
+            AppMenuEntry(
+                text = stringResource(R.string.trpg_sheet_title),
+                icon = HugeIcons.DiceFaces01,
+                onClick = {
+                    overflowExpanded = false
+                    onOpenTrpgState()
+                },
+            )
+        } else {
+            null
+        },
+        AppMenuEntry(
+            text = stringResource(R.string.chat_page_menu_ai_translator),
+            icon = HugeIcons.LanguageCircle,
+            onClick = {
+                overflowExpanded = false
+                onOpenTool(ChatToolEntry.Translator)
+            },
+        ),
+        AppMenuEntry(
+            text = stringResource(R.string.chat_page_menu_image_generation),
+            icon = HugeIcons.Image02,
+            onClick = {
+                overflowExpanded = false
+                onOpenTool(ChatToolEntry.ImageGen)
+            },
+        ),
+        AppMenuEntry(
+            text = stringResource(R.string.chat_page_menu_video_generation),
+            icon = HugeIcons.Video01,
+            onClick = {
+                overflowExpanded = false
+                onOpenTool(ChatToolEntry.VideoGen)
+            },
+        ),
+    )
 
     // 收起时给顶栏一层极淡的 surface 底：滚上去的消息在顶栏下方渐隐，但顶栏本身要能从
     // 满屏正文里分出来。26% 是 moxw 的取值——比实心一条更接近 myagent 原版的通顶观感。
@@ -1020,13 +1157,18 @@ private fun TopBar(
             // 没有壁纸就完全透明——磨砂在纯色背景下没有可模糊的东西，只会让标题看起来发灰。
             val titleShape = RoundedCornerShape(12.dp)
             Surface(
-                onClick = {
-                    if (conversation.messageNodes.isNotEmpty()) {
-                        drawerVm.requestRenameConversation(conversation)
-                    } else {
-                        toaster.show(editTitleWarning, type = ToastType.Warning)
-                    }
-                },
+                // 点击改名（老行为）；长按仍可打开同桌参与者。参与者现在也在右侧溢出菜单里，
+                // 长按只是保留老手势，不再是不看文档就找不到的唯一入口。
+                modifier = Modifier.combinedClickable(
+                    onClick = {
+                        if (conversation.messageNodes.isNotEmpty()) {
+                            drawerVm.requestRenameConversation(conversation)
+                        } else {
+                            toaster.show(editTitleWarning, type = ToastType.Warning)
+                        }
+                    },
+                    onLongClick = onEditParticipants,
+                ),
                 shape = titleShape,
                 color = if (titleOnPhoto) {
                     MaterialTheme.colorScheme.surface.copy(alpha = PHOTO_TITLE_PLATE_ALPHA)
@@ -1073,24 +1215,15 @@ private fun TopBar(
             }
         },
         actions = {
-            ChatTopBarButton(onClick = { onOpenTool(ChatToolEntry.Translator) }) {
-                Icon(HugeIcons.LanguageCircle, stringResource(R.string.chat_page_menu_ai_translator))
-            }
-
-            ChatTopBarButton(onClick = { onOpenTool(ChatToolEntry.ImageGen) }) {
-                Icon(HugeIcons.Image02, stringResource(R.string.chat_page_menu_image_generation))
-            }
-
-            ChatTopBarButton(onClick = { onOpenTool(ChatToolEntry.VideoGen) }) {
-                Icon(HugeIcons.Video01, stringResource(R.string.chat_page_menu_video_generation))
-            }
-
             ChatTopBarButton(
                 onClick = {
                     onClickMenu()
                 },
             ) {
-                Icon(if (previewMode) HugeIcons.Cancel01 else HugeIcons.LeftToRightListBullet, stringResource(R.string.accessibility_chat_options))
+                Icon(
+                    if (previewMode) HugeIcons.Cancel01 else HugeIcons.LeftToRightListBullet,
+                    stringResource(R.string.accessibility_chat_options),
+                )
             }
 
             ChatTopBarButton(
@@ -1099,6 +1232,17 @@ private fun TopBar(
                 },
             ) {
                 Icon(HugeIcons.MessageAdd01, stringResource(R.string.chat_page_new_message))
+            }
+
+            Box {
+                ChatTopBarButton(onClick = { overflowExpanded = true }) {
+                    Icon(HugeIcons.MoreHorizontal, moreLabel)
+                }
+                AppDropdownMenu(
+                    expanded = overflowExpanded,
+                    onDismissRequest = { overflowExpanded = false },
+                    items = overflowItems,
+                )
             }
         },
     )

@@ -37,13 +37,60 @@ internal const val TOOL_CATALOG_MAX_SUMMARY_CHARS = 180
 /**
  * How tools are surfaced to the model.
  *
- * [DIRECT] injects every tool's schema up front; [PROGRESSIVE_CATALOG] injects only
- * the search/open pair, so the request stays small until the model explicitly opts in.
+ * [AUTO] is the default: a surface that fits under [TOOL_SURFACE_AUTO_DIRECT_MAX] tools is
+ * sent directly (one schema per tool, no discovery round-trip), and anything larger is
+ * catalogued. The threshold exists because the two regimes fail differently — a handful of
+ * extra schemas is cheap, but a real device reached 61 groups / 196 tools, and at that size
+ * the schema block itself starves the conversation. [DIRECT] and [PROGRESSIVE_CATALOG] are
+ * explicit opt-ins and still obey the [TOOL_SURFACE_HARD_DIRECT_MAX] safety valve, so an
+ * install that stored [DIRECT] before this threshold existed converges without a data
+ * migration.
  */
-enum class ToolSurfaceMode { DIRECT, PROGRESSIVE_CATALOG }
+enum class ToolSurfaceMode { AUTO, DIRECT, PROGRESSIVE_CATALOG }
 
-/** Where a catalogued tool comes from; used for scoring and serialized in search hits. */
-enum class ToolCatalogSource { LOCAL, MCP }
+/**
+ * AUTO sends a surface directly at or below this many tools.
+ *
+ * 24 matches what a small assistant actually enables (the always-direct groups plus a couple
+ * of catalogued ones); above it, discovery pays for itself. Tuned together with
+ * [TOOL_SURFACE_HARD_DIRECT_MAX] so the two regimes never both apply.
+ */
+const val TOOL_SURFACE_AUTO_DIRECT_MAX = 24
+
+/**
+ * An explicit [ToolSurfaceMode.DIRECT] choice is still capped here.
+ *
+ * 64 is ~3x the auto threshold: far enough that a deliberately large-but-sane surface keeps
+ * the direct behaviour the user asked for, low enough that the "61 groups / 196 tools" case
+ * cannot serialize itself into every request. Skipping the catalogue at that size does not
+ * preserve the user's intent anyway — the model cannot pick reliably among 196 schemas — so
+ * this is a safety valve, and the caller logs when it fires instead of switching silently.
+ */
+const val TOOL_SURFACE_HARD_DIRECT_MAX = 64
+
+/**
+ * The threshold decision on its own, so it can be tested without an Android runtime.
+ *
+ * [toolCount] is the number of schemas that would ship this turn if nothing were catalogued:
+ * local tools plus everything the caller adds outside [LocalTools] (MCP, plugin kernel and its
+ * admin tools). Counting only the local half under-reports exactly the installations that need
+ * the catalogue.
+ */
+fun decideCatalog(mode: ToolSurfaceMode, toolCount: Int): Boolean = when (mode) {
+    ToolSurfaceMode.PROGRESSIVE_CATALOG -> true
+    ToolSurfaceMode.AUTO -> toolCount > TOOL_SURFACE_AUTO_DIRECT_MAX
+    ToolSurfaceMode.DIRECT -> toolCount > TOOL_SURFACE_HARD_DIRECT_MAX
+}
+
+/**
+ * Where a catalogued tool comes from; used for scoring and serialized in search hits.
+ *
+ * [PLUGIN] covers both halves of the runtime plugin surface — the tools a loaded plugin
+ * declares and the always-on authoring tools (`plugin_write`, `plugin_check`, …). They used to
+ * be appended after the surface was assembled, which made them invisible to `tool_search` on a
+ * catalogued turn; they are now catalog entries like everything else.
+ */
+enum class ToolCatalogSource { LOCAL, MCP, PLUGIN }
 
 /**
  * One catalog entry.
@@ -65,10 +112,17 @@ data class ToolCatalogEntry(
  *
  * Why a class rather than a bare list: O(1) name lookup plus the scoring logic lives
  * next to the data it ranks. Fully immutable, so no locking is needed.
+ *
+ * Names are the tool-facing identity, so a duplicate name collapses to its FIRST entry:
+ * `entry(name)` then returns the same tool the materialization loop ships, and `entries` /
+ * `size` / search hits cannot disagree with it. Callers therefore build the list in
+ * precedence order (local → MCP → plugin) and get "a plugin can never shadow a built-in"
+ * for free. It also removes the pathological duplicate `LocalTools.getTools` produces
+ * (`side_review` / `web_fetch` / `web_extract` are emitted by every catalogued group).
  */
 class ToolCatalog(entries: List<ToolCatalogEntry>) {
-    val entries: List<ToolCatalogEntry> = entries.toList()
-    private val byName: Map<String, ToolCatalogEntry> = entries.associateBy { it.name }
+    val entries: List<ToolCatalogEntry> = entries.distinctBy { it.name }
+    private val byName: Map<String, ToolCatalogEntry> = this.entries.associateBy { it.name }
     val size: Int get() = entries.size
 
     fun entry(name: String): ToolCatalogEntry? = byName[name]
@@ -301,6 +355,34 @@ class ToolActivationState {
             activeCount = activeNames.size,
             evicted = evicted,
         )
+    }
+
+    /**
+     * Activate exactly [names] as the whole active set — the narrowing counterpart of
+     * [activate].
+     *
+     * A sub-agent whose parent passed a `tools` allow-list runs with a frozen surface: the
+     * dispatcher named the capabilities it wants, and `SubAgentSurface.apply` keeps only those
+     * names. When the conversation is catalogued, those names usually live *inside* the catalog
+     * (a local group outside the always-direct set, an MCP tool, a plugin tool) — so without
+     * activating them the allow-list would intersect an empty direct list and the child would
+     * run with no tools at all.
+     *
+     * Deliberately unlimited by [TOOL_CATALOG_MAX_OPEN_PER_CALL] (the allow-list is one
+     * decision, not a model's speculative batch) but still bounded by
+     * [TOOL_CATALOG_MAX_ACTIVE_SCHEMAS]: a frozen surface never ships more schemas than a
+     * normal turn would. Names outside [names] are released — on a narrowed surface they are
+     * filtered out downstream anyway, and keeping them would only confuse `tool_close`.
+     */
+    fun activateRequired(catalog: ToolCatalog, names: Collection<String>) = synchronized(lock) {
+        val required = names
+            .asSequence()
+            .distinct()
+            .filter { catalog.entry(it) != null }
+            .take(TOOL_CATALOG_MAX_ACTIVE_SCHEMAS)
+            .toList()
+        activeNames.clear()
+        activeNames.addAll(required)
     }
 
     /**

@@ -26,7 +26,6 @@ class ShareSheetTest {
             ),
             apiKey = "sk-test-key",
             baseUrl = "https://api.openai.com/v1",
-            chatCompletionsPath = "/chat/completions",
             useResponseApi = false,
             balanceOption = BalanceOption(enabled = false)
         )

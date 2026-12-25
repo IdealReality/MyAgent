@@ -8,6 +8,7 @@ import androidx.room.RawQuery
 import androidx.room.Update
 import androidx.sqlite.db.SimpleSQLiteQuery
 import androidx.sqlite.db.SupportSQLiteQuery
+import me.rerere.myagent.data.db.NodeSnapshot
 import me.rerere.myagent.data.db.entity.MessageNodeEntity
 
 @Dao
@@ -38,6 +39,24 @@ interface MessageNodeDAO {
         offset: Int
     ): List<MessageNodeEntity>
 
+    /**
+     * Stored node ids in position order, without the JSON bodies.
+     * The streaming fast path only needs the id prefix to prove that nothing before the tail
+     * changed; reading bodies there would cost the same as the rewrite it is meant to avoid.
+     */
+    @Query("SELECT id FROM message_node WHERE conversation_id = :conversationId ORDER BY node_index ASC")
+    suspend fun getNodeIds(conversationId: String): List<String>
+
+    /** Bodies included: used by the exact diff for explicit saves, limited to the prefix that can differ. */
+    @Query(
+        "SELECT id AS id, node_index AS nodeIndex, messages AS body, select_index AS selectIndex " +
+            "FROM message_node WHERE conversation_id = :conversationId ORDER BY node_index ASC LIMIT :limit"
+    )
+    suspend fun getNodeSnapshotsUpTo(conversationId: String, limit: Int): List<NodeSnapshot>
+
+    @Query("DELETE FROM message_node WHERE conversation_id = :conversationId AND node_index >= :fromIndex")
+    suspend fun deleteFromIndex(conversationId: String, fromIndex: Int)
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertAll(nodes: List<MessageNodeEntity>)
 
@@ -46,9 +65,6 @@ interface MessageNodeDAO {
 
     @Update
     suspend fun update(node: MessageNodeEntity)
-
-    @Query("DELETE FROM message_node WHERE conversation_id = :conversationId")
-    suspend fun deleteByConversation(conversationId: String)
 
     @Query("DELETE FROM message_node WHERE id = :nodeId")
     suspend fun deleteById(nodeId: String)

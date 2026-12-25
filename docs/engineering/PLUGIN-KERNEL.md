@@ -232,7 +232,7 @@ chips / message 卡片、含 HTML 槽位）、`hooks.before_turn`、`hooks.after
 ## 8. 验证
 
 - JVM 单测：manifest 校验（含 `ui.slots` 的 where/type/file/items/height）、钩子名与 `after_tool`、路径逃逸、store 快照/回滚/自动停用/KV、registry 装载/缓存/健康度、槽位查询与动作（未声明即拒、失败不计数）、`after_tool` 替换/空返回/零声明零调用。
-- 真机：插件页「自检」走真实 QuickJS 加载入口并报告注册结果；示例插件 `sample-clock` 首次启动投放一次。
+- 真机：插件页「自检」走真实 QuickJS 加载入口并报告注册结果。APK 不再内置示例插件（`assets/plugins/` 为空），插件一律由用户导入。
 - 回归基线：`testPureUnitTest` 既有失败集合不变（Windows 环境既有 74 条，与本改动无关）。
 
 ## 9. 已知限制

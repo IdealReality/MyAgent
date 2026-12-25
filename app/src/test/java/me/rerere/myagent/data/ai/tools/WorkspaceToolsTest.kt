@@ -36,6 +36,38 @@ class WorkspaceToolsTest {
     }
 
     @Test
+    fun `app-db paths are write targets that file tools must refuse`() {
+        // The live Room database directory: mounted into the rootfs, readable, never writable via file tools.
+        assertTrue("/app-db/my_agent".isAppDbWriteTarget())
+        assertTrue("/app-db".isAppDbWriteTarget())
+        assertTrue("/app-db/my_agent-wal".isAppDbWriteTarget())
+        // Writes run through the rootfs shell, i.e. PRoot guest semantics: `/app-db/..` is guest `/`,
+        // so this lands in the rootfs' own /databases, not the host database directory.
+        assertFalse("/app-db/../databases/my_agent".isAppDbWriteTarget())
+        // Escapes that only land on /app-db after collapsing `..`
+        assertTrue("/workspace/../app-db/my_agent".isAppDbWriteTarget())
+        assertTrue("/workspace/../../app-db/my_agent".isAppDbWriteTarget())
+        // Lookalikes, ordinary `..` traversal inside the workspace, and writable areas stay allowed
+        assertFalse("/workspace/notes/../x".isAppDbWriteTarget())
+        assertFalse("/workspace/a/./b".isAppDbWriteTarget())
+        assertFalse("/workspace/app-db-notes.md".isAppDbWriteTarget())
+        assertFalse("/app-dbfile/my_agent".isAppDbWriteTarget())
+        assertFalse("/workspace/x".isAppDbWriteTarget())
+        assertFalse("/tmp/x".isAppDbWriteTarget())
+    }
+
+    @Test
+    fun `write guard rejects app-db and lets ordinary paths through`() {
+        val rejected = runCatching { requireWorkspaceWriteAllowed("/app-db/my_agent") }
+        assertTrue(rejected.exceptionOrNull() is IllegalArgumentException)
+        assertTrue(rejected.exceptionOrNull()!!.message!!.contains("/app-db"))
+
+        // Control: the same guard must not block a normal workspace write.
+        requireWorkspaceWriteAllowed("/workspace/notes/../x")
+        requireWorkspaceWriteAllowed("/skills/foo/SKILL.md")
+    }
+
+    @Test
     fun `formatWorkspaceTree renders empty directory`() {
         val text = formatWorkspaceTree("/workspace", WorkspaceTreeResult(entries = emptyList(), truncated = false))
         assertEquals("/workspace/ (empty)", text)

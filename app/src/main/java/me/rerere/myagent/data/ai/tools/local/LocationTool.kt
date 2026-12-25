@@ -1,6 +1,7 @@
 package me.rerere.myagent.data.ai.tools.local
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.content.Context
 import android.location.Location
 import android.location.LocationManager
@@ -42,6 +43,9 @@ private fun JsonObjectBuilder.putLocation(loc: Location, providerName: String) {
     put("timestamp_ms", loc.time)
 }
 
+// Every getLastKnownLocation call below is wrapped in try/catch(SecurityException); lint only
+// accepts an explicit checkSelfPermission, which would be a second, racy permission check.
+@SuppressLint("MissingPermission")
 fun locationTool(context: Context): Tool = Tool(
     name = "get_location",
     description = """

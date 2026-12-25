@@ -27,21 +27,35 @@ internal data class AutoCompactionMessageGroup(
     val id: Uuid = nodes.first().id
     val terminalNode: MessageNode = nodes.last()
 
-    val displayMessage: UIMessage = terminalNode.currentMessage.copy(
-        parts = nodes.flatMapIndexed { index, node ->
-            val message = node.currentMessage
-            if (message.role == MessageRole.USER && nodes.size > 1 && index != nodes.lastIndex) {
-                // 插话：转成带 `myagent.interjection` 标记的 Text part，
-                // 渲染层（ChatMessage）把它画成内嵌卡片，前后两段 assistant
-                // 在视觉上保持同一条连续消息。
-                listOf(interjectionPart(message))
-            } else {
-                message.parts
-            }
-        },
-        annotations = nodes.flatMap { it.currentMessage.annotations },
-        createdAt = nodes.first().currentMessage.createdAt,
-    )
+    /**
+     * The one message this group renders.
+     *
+     * A single-node group is the overwhelmingly common case (no compaction, no interjection)
+     * and needs no merge at all. It used to go through the same `copy(parts = …, annotations =
+     * …)` as a real merge, which allocated a fresh [UIMessage] and parts list for every message
+     * in the conversation on every streaming token — and changed each item's identity, so
+     * LazyColumn could not skip any of them. Returning the node's own message keeps identity
+     * stable and makes the untouched cards genuinely skippable.
+     */
+    val displayMessage: UIMessage = if (nodes.size == 1) {
+        terminalNode.currentMessage
+    } else {
+        terminalNode.currentMessage.copy(
+            parts = nodes.flatMapIndexed { index, node ->
+                val message = node.currentMessage
+                if (message.role == MessageRole.USER && index != nodes.lastIndex) {
+                    // 插话：转成带 `myagent.interjection` 标记的 Text part，
+                    // 渲染层（ChatMessage）把它画成内嵌卡片，前后两段 assistant
+                    // 在视觉上保持同一条连续消息。
+                    listOf(interjectionPart(message))
+                } else {
+                    message.parts
+                }
+            },
+            annotations = nodes.flatMap { it.currentMessage.annotations },
+            createdAt = nodes.first().currentMessage.createdAt,
+        )
+    }
 }
 
 /** 插话内容压成一段文本；非文本附件降级为占位符，卡片里至少能看到用户说了什么。 */

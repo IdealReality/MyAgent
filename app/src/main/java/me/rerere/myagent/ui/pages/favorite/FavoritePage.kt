@@ -138,13 +138,11 @@ private fun SwipeableFavoriteCard(
         initialValue = SwipeToDismissBoxValue.Settled,
     )
 
-    LaunchedEffect(dismissState.currentValue) {
-        when (dismissState.currentValue) {
-            SwipeToDismissBoxValue.EndToStart -> {
-                onDelete()
-            }
-
-            else -> {}
+    // 监听 settledValue 而不是 currentValue：currentValue 在动画中途就会翻到最近锚点，
+    // 会重启这个 effect 并在 onDelete() 执行前把它取消掉（上游 54aa81148）
+    LaunchedEffect(dismissState.settledValue) {
+        if (dismissState.settledValue == SwipeToDismissBoxValue.EndToStart) {
+            onDelete()
         }
     }
 

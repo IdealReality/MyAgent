@@ -1,6 +1,7 @@
 package me.rerere.myagent.data.repository
 
 import android.database.sqlite.SQLiteBlobTooBigException
+import android.database.sqlite.SQLiteDatabaseCorruptException
 import android.util.Log
 import androidx.paging.Pager
 import androidx.paging.PagingConfig
@@ -8,12 +9,25 @@ import androidx.paging.PagingData
 import androidx.paging.PagingSource
 import androidx.paging.map
 import androidx.room.withTransaction
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.serialization.SerializationException
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import me.rerere.ai.ui.UIMessage
+import me.rerere.myagent.AppScope
 import me.rerere.common.android.Logging
 import me.rerere.myagent.data.db.AppDatabase
+import me.rerere.myagent.data.db.MessageNodeWritePlan
+import me.rerere.myagent.data.db.commonNodePrefix
+import me.rerere.myagent.data.db.planMessageNodeTailRewrite
+import me.rerere.myagent.data.db.planMessageNodeWrites
+import me.rerere.myagent.data.db.planFtsNodeSync
 import me.rerere.myagent.data.db.fts.MessageFtsManager
 import me.rerere.myagent.data.db.fts.MessageSearchSort
 import me.rerere.myagent.data.db.dao.ConversationDAO
@@ -23,11 +37,14 @@ import me.rerere.myagent.data.db.dao.MessageNodeDAO
 import me.rerere.myagent.data.db.entity.ConversationEntity
 import me.rerere.myagent.data.db.entity.ConversationCompactionEntity
 import me.rerere.myagent.data.db.entity.MessageNodeEntity
+import me.rerere.myagent.data.favorite.NodeFavoriteAdapter
 import me.rerere.myagent.data.files.FilesManager
 import me.rerere.myagent.data.model.Conversation
 import me.rerere.myagent.data.model.ConversationCompaction
 import me.rerere.myagent.data.model.MessageNode
 import me.rerere.myagent.utils.JsonInstant
+import me.rerere.myagent.utils.replaceLoneSurrogates
+import me.rerere.myagent.utils.splitSqliteMergedSurrogates
 import java.time.Instant
 import kotlin.uuid.Uuid
 
@@ -39,12 +56,15 @@ class ConversationRepository(
     private val database: AppDatabase,
     private val filesManager: FilesManager,
     private val messageFtsManager: MessageFtsManager,
+    private val appScope: AppScope,
 ) {
     companion object {
         private const val TAG = "ConversationRepository"
         private const val PAGE_SIZE = 20
         private const val INITIAL_LOAD_SIZE = 40
     }
+
+    private val rebuildIndexMutex = Mutex()
 
     suspend fun hasFileReference(fileUrl: String): Boolean =
         messageNodeDAO.hasFileReference(JsonInstant.encodeToString(fileUrl))
@@ -347,24 +367,212 @@ class ConversationRepository(
             saveMessageNodes(conversation.id.toString(), conversation.messageNodes)
         }
         if (updateSearchIndex) {
-            messageFtsManager.indexConversation(conversation)
+            withIndexRecovery(Unit) { messageFtsManager.indexConversation(conversation) }
         }
     }
 
+    /**
+     * Explicit save: edits, deletes, branch switches, regenerates.
+     *
+     * Only rows whose id/body/selected branch actually differ are written. Bodies are read for
+     * the common id prefix only, so a conversation that appends one message writes one row
+     * instead of deleting and re-inserting every node.
+     */
     suspend fun updateConversation(
         conversation: Conversation,
         updateSearchIndex: Boolean = true,
     ) {
-        database.withTransaction {
+        val conversationId = conversation.id.toString()
+        val nodes = conversation.messageNodes
+        val outcome = database.withTransaction {
             conversationDAO.update(
                 conversationToConversationEntity(conversation)
             )
-            // 删除旧的节点，插入新的节点
-            messageNodeDAO.deleteByConversation(conversation.id.toString())
-            saveMessageNodes(conversation.id.toString(), conversation.messageNodes)
+            val computed = exactNodeWritePlan(conversationId, nodes)
+            applyNodeWritePlan(conversationId, nodes, computed.plan)
+            deleteFavoritesForRemovedNodes(conversationId, computed.oldIds, nodes)
+            computed
         }
         if (updateSearchIndex) {
+            syncSearchIndex(conversation, outcome)
+        }
+    }
+
+    /**
+     * Search projection maintenance for one save.
+     *
+     * Touches only the nodes the storage plan actually changed, using the same plan that decided
+     * the `message_node` writes — the projection can therefore never disagree with the rows.
+     * `title` / `update_at` are denormalized onto every row, so they get a column-only UPDATE.
+     * If the conversation has nodes but no projection rows at all (a lost rebuild, or a stream
+     * that was the first writer of the conversation while `updateSearchIndex` was false), fall
+     * back to a full reindex so a conversation can never stay half-indexed.
+     *
+     * [verifyProjection] makes the coverage check run even when the node diff is non-empty. It is
+     * set by the streaming final flush, the one save that can arrive at a conversation whose
+     * projection was never written; explicit saves only pay the scan when there is nothing to
+     * sync, as before.
+     */
+    private suspend fun syncSearchIndex(
+        conversation: Conversation,
+        outcome: NodeWriteOutcome,
+        verifyProjection: Boolean = false,
+    ) {
+        val conversationId = conversation.id.toString()
+        val fts = planFtsNodeSync(
+            oldIds = outcome.oldIds,
+            newIds = conversation.messageNodes.map { it.id.toString() },
+            plan = outcome.plan,
+        )
+        val projectionMissing = conversation.messageNodes.isNotEmpty() &&
+            (verifyProjection || fts.isEmpty) &&
+            messageFtsManager.countRows(conversationId) == 0
+        if (projectionMissing) {
+            Log.w(TAG, "syncSearchIndex: empty projection for a non-empty $conversationId; reindexing")
             messageFtsManager.indexConversation(conversation)
+            return
+        }
+        if (!fts.isEmpty) {
+            messageFtsManager.syncNodes(conversation, fts.deleteNodeIds, fts.insertNodeIds)
+        }
+        messageFtsManager.refreshConversationMeta(conversationId, conversation.title, conversation.updateAt)
+    }
+
+    /**
+     * Streaming snapshot: ChatService flushes one every `STREAMING_PERSIST_INTERVAL_MS` (500 ms)
+     * while tokens arrive. The only mutation a stream performs is growing the last node and
+     * appending new ones, so the stored id prefix is enough to prove the rest is untouched — no
+     * body is read and exactly one row is rewritten. Anything else (an edit landed mid-stream)
+     * falls back to [exactNodeWritePlan], which compares bodies and is always correct.
+     *
+     * [updateSearchIndex] defaults to `false` and must stay that way for the 500 ms flushes: a
+     * token-level snapshot may not touch the search projection. The final flush of a finished,
+     * stopped or failed stream passes `true`, which syncs only the nodes this snapshot actually
+     * wrote (the live tail plus anything appended) — never a delete-all/insert-all rebuild, so
+     * the newest assistant reply becomes searchable without re-tokenizing the whole conversation.
+     */
+    suspend fun updateConversationStreaming(
+        conversation: Conversation,
+        updateSearchIndex: Boolean = false,
+    ) {
+        val conversationId = conversation.id.toString()
+        val nodes = conversation.messageNodes
+        val outcome = database.withTransaction {
+            conversationDAO.update(
+                conversationToConversationEntity(conversation)
+            )
+            val oldIds = messageNodeDAO.getNodeIds(conversationId)
+            val plan = planMessageNodeTailRewrite(
+                oldIds = oldIds,
+                newIds = nodes.map { it.id.toString() },
+            ) ?: exactNodeWritePlan(conversationId, nodes, knownOldIds = oldIds).plan
+            applyNodeWritePlan(conversationId, nodes, plan)
+            deleteFavoritesForRemovedNodes(conversationId, oldIds, nodes)
+            NodeWriteOutcome(plan, oldIds)
+        }
+        if (updateSearchIndex) {
+            syncSearchIndex(conversation, outcome, verifyProjection = true)
+        }
+    }
+
+    /**
+     * Storage plan plus the ids it was computed from. The FTS projection needs the removed ids
+     * to delete their rows, and only this outcome knows which positions those were.
+     */
+    private data class NodeWriteOutcome(
+        val plan: MessageNodeWritePlan,
+        val oldIds: List<String>,
+    )
+
+    /**
+     * Full-pass plan: reads stored ids (cheap) to find the common prefix, then bodies for that
+     * prefix only to decide which of those rows actually changed.
+     *
+     * Reading bodies is new here (the old code only ever wrote them), and a single oversized
+     * `messages` blob throws [SQLiteBlobTooBigException] at the CursorWindow limit — the same
+     * failure `loadMessageNodes` recovers from. Any read failure therefore degrades to the
+     * pre-existing behaviour: rewrite every row. Correctness never depends on the diff.
+     */
+    private suspend fun exactNodeWritePlan(
+        conversationId: String,
+        nodes: List<MessageNode>,
+        /** Stored ids the caller already read (streaming path); `null` = read them here. */
+        knownOldIds: List<String>? = null,
+    ): NodeWriteOutcome {
+        val oldIds = knownOldIds ?: messageNodeDAO.getNodeIds(conversationId)
+        val newIds = nodes.map { it.id.toString() }
+        val common = commonNodePrefix(oldIds, newIds)
+        val stored = try {
+            if (common > 0) messageNodeDAO.getNodeSnapshotsUpTo(conversationId, common) else emptyList()
+        } catch (e: SQLiteBlobTooBigException) {
+            Log.w(TAG, "exactNodeWritePlan: node body too large to compare (conversationId=$conversationId); rewriting all rows", e)
+            return NodeWriteOutcome(fullRewritePlan(oldIds, nodes.size), oldIds)
+        } catch (e: CancellationException) {
+            // CancellationException 是 IllegalStateException 的子类，必须先重新抛出，否则取消后会在事务内无限循环
+            throw e
+        } catch (e: IllegalStateException) {
+            Log.w(TAG, "exactNodeWritePlan: node body unreadable (conversationId=$conversationId); rewriting all rows", e)
+            return NodeWriteOutcome(fullRewritePlan(oldIds, nodes.size), oldIds)
+        }
+        val bodies = if (common > 0) {
+            // 与 saveMessageNodes 落库前的 replaceLoneSurrogates 保持一致，否则每轮比对都会判成"内容变了"
+            nodes.subList(0, common).map { JsonInstant.encodeToString(it.messages).replaceLoneSurrogates() }
+        } else {
+            emptyList()
+        }
+        val plan = planMessageNodeWrites(oldIds, newIds) { index ->
+            val old = stored.getOrNull(index)
+            old == null ||
+                old.nodeIndex != index ||
+                old.selectIndex != nodes[index].selectIndex ||
+                old.body != bodies[index]
+        }
+        return NodeWriteOutcome(plan, oldIds)
+    }
+
+    private fun fullRewritePlan(oldIds: List<String>, newCount: Int) = MessageNodeWritePlan(
+        deleteFromOldIndex = if (oldIds.isEmpty()) null else 0,
+        rewriteIndices = emptyList(),
+        insertFromNewIndex = 0,
+        newCount = newCount,
+    )
+
+    private suspend fun applyNodeWritePlan(
+        conversationId: String,
+        nodes: List<MessageNode>,
+        plan: MessageNodeWritePlan,
+    ) {
+        if (plan.isEmpty) return
+        // Delete first: rewrite indices always sit below deleteFromOldIndex, so the two never
+        // touch the same row.
+        plan.deleteFromOldIndex?.let { messageNodeDAO.deleteFromIndex(conversationId, it) }
+        plan.rewriteIndices.forEach { index ->
+            messageNodeDAO.update(nodes[index].toEntity(conversationId, index))
+        }
+        if (plan.insertFromNewIndex < nodes.size) {
+            messageNodeDAO.insertAll(
+                (plan.insertFromNewIndex until nodes.size).map { index ->
+                    nodes[index].toEntity(conversationId, index)
+                }
+            )
+        }
+    }
+
+    /**
+     * 节点从会话里移除（删消息、切分支截断）时同步删掉这些节点的收藏：
+     * 收藏表和会话没有外键，不删会在收藏页留下悬空条目。放在写事务里保证原子。
+     * 移植自 rikkahub upstream 3733bac8f。
+     */
+    private suspend fun deleteFavoritesForRemovedNodes(
+        conversationId: String,
+        oldIds: List<String>,
+        nodes: List<MessageNode>,
+    ) {
+        val newIds = nodes.mapTo(HashSet()) { it.id.toString() }
+        val removed = oldIds.filterNot { it in newIds }
+        if (removed.isEmpty()) return
+        removed.chunked(500).forEach { chunk ->
+            favoriteDAO.deleteByRefKeys(chunk.map { NodeFavoriteAdapter.buildRefKey(conversationId, it) })
         }
     }
 
@@ -376,6 +584,8 @@ class ConversationRepository(
             conversation
         }
         database.withTransaction {
+            // 收藏表和会话没有外键，删会话时要在同一事务里删掉该会话的节点收藏
+            favoriteDAO.deleteNodeFavoritesOfConversation(conversation.id.toString())
             // message_node 会通过 CASCADE 自动删除
             conversationDAO.delete(
                 conversationToConversationEntity(conversation)
@@ -385,7 +595,7 @@ class ConversationRepository(
         // authoritative delete has committed, so a failed/rolled-back transaction can't
         // leave the conversation still present but unsearchable (matches insert/update,
         // which already index only after their transaction completes).
-        messageFtsManager.deleteConversation(conversation.id.toString())
+        withIndexRecovery(Unit) { messageFtsManager.deleteConversation(conversation.id.toString()) }
         filesManager.deleteChatFiles(fullConversation.files)
     }
 
@@ -393,20 +603,54 @@ class ConversationRepository(
         keyword: String,
         sort: MessageSearchSort = MessageSearchSort.RELEVANCE,
         assistantId: Uuid? = null,
-    ) = messageFtsManager.search(keyword, sort, assistantId?.toString())
-
-    suspend fun rebuildAllIndexes(onProgress: (current: Int, total: Int) -> Unit = { _, _ -> }) {
-        messageFtsManager.deleteAll()
-        val allIds = conversationDAO.getAllIds()
-        val total = allIds.size
-        allIds.forEachIndexed { index, id ->
-            val entity = conversationDAO.getConversationById(id) ?: return@forEachIndexed
-            val nodes = loadMessageNodes(entity.id)
-            val conversation = conversationEntityToConversation(entity, nodes)
-            messageFtsManager.indexConversation(conversation)
-            onProgress(index + 1, total)
-        }
+    ) = withIndexRecovery(emptyList()) {
+        messageFtsManager.search(keyword, sort, assistantId?.toString())
     }
+
+    /**
+     * 消息索引只是搜索用的派生数据，出错不能连累会话的保存和删除。
+     * 索引报 SQLITE_CORRUPT 且主库完好时，重置索引表、在后台重建全部索引，本次操作返回 [fallback]；
+     * 主库本身损坏则原样抛出。
+     * 移植自 rikkahub upstream a09e4dc54。
+     */
+    private suspend fun <T> withIndexRecovery(fallback: T, block: suspend () -> T): T = try {
+        block()
+    } catch (e: SQLiteDatabaseCorruptException) {
+        Log.e(TAG, "withIndexRecovery: message index operation hit corruption", e)
+        // 删表和安排重建要一起做完：调用方（比如被 collectLatest 取消的搜索）若在两者之间被取消，
+        // 索引表已经清空又不会再报错，搜索就一直是空的
+        val recovered = withContext(NonCancellable) {
+            messageFtsManager.resetIfOnlyIndexCorrupt().also { reset ->
+                if (reset) {
+                    appScope.launch {
+                        runCatching { rebuildAllIndexes() }.onFailure {
+                            if (it is CancellationException) throw it
+                            Log.e(TAG, "withIndexRecovery: rebuilding message index failed", it)
+                        }
+                    }
+                }
+            }
+        }
+        if (!recovered) throw e
+        fallback
+    }
+
+    suspend fun rebuildAllIndexes(onProgress: (current: Int, total: Int) -> Unit = { _, _ -> }) =
+        rebuildIndexMutex.withLock {
+            messageFtsManager.deleteAll()
+            val allIds = conversationDAO.getAllIds()
+            val total = allIds.size
+            allIds.forEachIndexed { index, id ->
+                // 读会话和写索引放进同一个事务：事务持有写锁，并发的保存只能整个排在它之前或之后，
+                // 不会在读出旧消息之后、写索引之前插进来，被这里用旧内容覆盖掉新索引
+                database.withTransaction {
+                    val entity = conversationDAO.getConversationById(id) ?: return@withTransaction
+                    val nodes = loadMessageNodes(entity.id)
+                    messageFtsManager.indexConversation(conversationEntityToConversation(entity, nodes))
+                }
+                onProgress(index + 1, total)
+            }
+        }
 
     /**
      * Repair the FTS5 search index when SQLite reports a malformed inverted index. Drops
@@ -476,7 +720,7 @@ class ConversationRepository(
             createAt = conversation.createAt.toEpochMilli(),
             updateAt = conversation.updateAt.toEpochMilli(),
             assistantId = conversation.assistantId.toString(),
-            chatSuggestions = JsonInstant.encodeToString(conversation.chatSuggestions),
+            chatSuggestions = JsonInstant.encodeToString(conversation.chatSuggestions).replaceLoneSurrogates(),
             isPinned = conversation.isPinned,
             customSystemPrompt = conversation.customSystemPrompt ?: "",
             modeInjectionIds = JsonInstant.encodeToString(conversation.modeInjectionIds),
@@ -484,6 +728,7 @@ class ConversationRepository(
             workspaceCwd = conversation.workspaceCwd ?: "",
             folderId = conversation.folderId?.toString() ?: "",
             chatModelId = encodeChatModelId(conversation.chatModelId),
+            participantIds = JsonInstant.encodeToString(conversation.participantIds),
         )
     }
 
@@ -506,6 +751,9 @@ class ConversationRepository(
             workspaceCwd = conversationEntity.workspaceCwd.ifEmpty { null },
             folderId = conversationEntity.folderId.ifEmpty { null }?.let { Uuid.parse(it) },
             chatModelId = decodeChatModelId(conversationEntity.chatModelId),
+            participantIds = runCatching {
+                JsonInstant.decodeFromString<List<Uuid>>(conversationEntity.participantIds)
+            }.getOrDefault(emptyList()),
         )
     }
 
@@ -580,8 +828,9 @@ class ConversationRepository(
         return database.withTransaction {
             val nodes = mutableListOf<MessageNode>()
 
-            fun toMessageNode(entity: MessageNodeEntity): MessageNode {
-                val messages = JsonInstant.decodeFromString<List<UIMessage>>(entity.messages)
+            fun toMessageNode(entity: MessageNodeEntity): MessageNode? {
+                // 上游 716288868：旧版本写入的落单代理字符可能吞掉 JSON 里的引号或反斜杠，先尝试还原
+                val messages = decodeNodeMessages(entity) ?: return null
                 val nodeId = Uuid.parse(entity.id)
                 return MessageNode(
                     id = nodeId,
@@ -607,12 +856,15 @@ class ConversationRepository(
                     } catch (e: SQLiteBlobTooBigException) {
                         Log.e(TAG, "loadMessageNodes: dropping unreadable node (conversationId=$conversationId, position=$rowOffset)", e)
                         continue
+                    } catch (e: CancellationException) {
+                        // 上游 923ad3d91：取消不是解码失败，不能当作坏行 continue
+                        throw e
                     } catch (e: IllegalStateException) {
                         Log.e(TAG, "loadMessageNodes: dropping unreadable node (conversationId=$conversationId, position=$rowOffset)", e)
                         continue
                     }
                     if (row.isEmpty()) return i
-                    nodes.add(toMessageNode(row.single()))
+                    toMessageNode(row.single())?.let { nodes.add(it) }
                 }
                 return pageSize
             }
@@ -627,6 +879,9 @@ class ConversationRepository(
                     val consumed = recoverPageRowByRow(offset, pageSize)
                     offset += consumed
                     if (consumed < pageSize) break else continue
+                } catch (e: CancellationException) {
+                    // 上游 923ad3d91：取消不是解码失败，不能当作坏页重试
+                    throw e
                 } catch (e: IllegalStateException) {
                     Log.e(TAG, "loadMessageNodes: page failed to decode (conversationId=$conversationId, offset=$offset, pageSize=$pageSize); retrying row-by-row", e)
                     val consumed = recoverPageRowByRow(offset, pageSize)
@@ -634,7 +889,7 @@ class ConversationRepository(
                     if (consumed < pageSize) break else continue
                 }
                 if (page.isEmpty()) break
-                page.forEach { entity -> nodes.add(toMessageNode(entity)) }
+                page.forEach { entity -> toMessageNode(entity)?.let { nodes.add(it) } }
                 offset += page.size
             }
             nodes
@@ -642,17 +897,37 @@ class ConversationRepository(
     }
 
     private suspend fun saveMessageNodes(conversationId: String, nodes: List<MessageNode>) {
-        val entities = nodes.mapIndexed { index, node ->
-            MessageNodeEntity(
-                id = node.id.toString(),
-                conversationId = conversationId,
-                nodeIndex = index,
-                messages = JsonInstant.encodeToString(node.messages),
-                selectIndex = node.selectIndex
-            )
-        }
-        messageNodeDAO.insertAll(entities)
+        messageNodeDAO.insertAll(
+            nodes.mapIndexed { index, node -> node.toEntity(conversationId, index) }
+        )
     }
+
+    private fun decodeNodeMessages(entity: MessageNodeEntity): List<UIMessage>? {
+        try {
+            return JsonInstant.decodeFromString<List<UIMessage>>(entity.messages)
+        } catch (e: SerializationException) {
+            // 旧版本写入的落单代理字符可能吞掉了 JSON 里的引号或反斜杠，先尝试还原
+            val repaired = entity.messages.splitSqliteMergedSurrogates()
+            if (repaired != entity.messages) {
+                try {
+                    return JsonInstant.decodeFromString<List<UIMessage>>(repaired).also {
+                        Log.w(CONVERSATION_REPOSITORY_TAG, "decodeNodeMessages: repaired node ${entity.id}", e)
+                    }
+                } catch (_: SerializationException) {
+                }
+            }
+            Log.e(CONVERSATION_REPOSITORY_TAG, "decodeNodeMessages: skip broken node ${entity.id}", e)
+            return null
+        }
+    }
+
+    private fun MessageNode.toEntity(conversationId: String, index: Int) = MessageNodeEntity(
+        id = id.toString(),
+        conversationId = conversationId,
+        nodeIndex = index,
+        messages = JsonInstant.encodeToString(messages).replaceLoneSurrogates(),
+        selectIndex = selectIndex,
+    )
 }
 
 private const val CONVERSATION_REPOSITORY_TAG = "ConversationRepository"

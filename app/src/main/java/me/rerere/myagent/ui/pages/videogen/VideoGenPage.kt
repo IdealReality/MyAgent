@@ -83,6 +83,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import me.rerere.ai.provider.ModelType
+import me.rerere.ai.provider.providers.openai.pickMediaModelId
 import me.rerere.ai.ui.ImageAspectRatio
 import me.rerere.common.android.appTempFolder
 import me.rerere.hugeicons.HugeIcons
@@ -222,6 +223,19 @@ private fun VideoGenScreen(vm: VideoGenVM) {
     val scope = rememberCoroutineScope()
     val toaster = LocalToaster.current
     val context = LocalContext.current
+
+    // Same guard as the image page: an id left over from a deleted model (or from before gateway
+    // media models were tagged) must not leave the page pointing at a chat model.
+    LaunchedEffect(settings.providers) {
+        val picked = pickMediaModelId(
+            currentId = settings.videoGenerationModelId,
+            models = settings.providers.flatMap { it.models },
+            type = ModelType.VIDEO,
+        ) ?: return@LaunchedEffect
+        if (picked != settings.videoGenerationModelId) {
+            vm.settingsStore.update { it.copy(videoGenerationModelId = picked) }
+        }
+    }
     val filesManager: FilesManager = koinInject()
     var showSettingsSheet by remember { mutableStateOf(false) }
 

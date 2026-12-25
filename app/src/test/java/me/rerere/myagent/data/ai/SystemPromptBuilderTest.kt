@@ -62,6 +62,27 @@ class SystemPromptBuilderTest {
     }
 
     @Test
+    fun `host identity leads the stable section and time closes the volatile section`() {
+        val (stable, volatile) = builder.buildSections(
+            assistantPrompt = "You are helpful.",
+            hostIdentityPrompt = "HOST IDENTITY",
+            memoryPrompt = "**Memories** m1",
+            timePrompt = "[Now] 2026-11-18 21:40",
+        )
+        assertTrue("identity must be the very first thing sent", stable.startsWith("HOST IDENTITY"))
+        assertTrue(stable.indexOf("HOST IDENTITY") < stable.indexOf("You are helpful."))
+        assertFalse("identity is stable, not volatile", volatile.contains("HOST IDENTITY"))
+        assertTrue("time must be last for recency", volatile.endsWith("[Now] 2026-11-18 21:40"))
+        assertTrue(volatile.indexOf("**Memories** m1") < volatile.indexOf("[Now]"))
+    }
+
+    @Test
+    fun `identity alone does not leave stray blank lines`() {
+        val (stable, _) = builder.buildSections(assistantPrompt = "", hostIdentityPrompt = "ID")
+        assertEquals("ID", stable)
+    }
+
+    @Test
     fun `build equals stable joined with volatile`() {
         val (stable, volatile) = builder.buildSections(assistantPrompt = "A", memoryPrompt = "M")
         assertEquals(

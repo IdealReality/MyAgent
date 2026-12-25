@@ -17,12 +17,12 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.merge
 import me.rerere.myagent.data.ai.AssistantResolver
 import me.rerere.myagent.data.datastore.SettingsStore
+import me.rerere.myagent.data.model.Conversation
 import me.rerere.myagent.data.repository.ConversationRepository
 import me.rerere.myagent.data.repository.FolderRepository
 import me.rerere.myagent.service.ChatService
 import me.rerere.myagent.web.BadRequestException
 import me.rerere.myagent.web.NotFoundException
-import me.rerere.myagent.web.dto.ConversationDto
 import me.rerere.myagent.web.dto.ConversationNodeUpdateEvent
 import me.rerere.myagent.web.dto.ConversationSnapshotEvent
 import me.rerere.myagent.web.dto.EditMessageRequest
@@ -42,7 +42,7 @@ import me.rerere.myagent.web.dto.UpdateConversationTitleRequest
 import me.rerere.myagent.web.dto.toDto
 import me.rerere.myagent.web.dto.toListDto
 import me.rerere.myagent.utils.JsonInstant
-import kotlin.time.Duration.Companion.seconds
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.uuid.Uuid
 
 fun Route.conversationRoutes(
@@ -389,16 +389,20 @@ fun Route.conversationRoutes(
             chatService.initializeConversation(uuid)
             chatService.addConversationReference(uuid)
 
+            // Heartbeat only proves the socket is alive; a dropped stream is recovered by the
+            // client reconnecting (first frame of every connection is a full snapshot).
             heartbeat {
-                period = 1.seconds
+                period = CONVERSATION_STREAM_HEARTBEAT_MILLIS.milliseconds
             }
 
             try {
                 var sequence = 0L
-                var previousDto: ConversationDto? = null
+                var previousConversation: Conversation? = null
+                var previousIsGenerating = false
 
                 val knownErrorIds = chatService.errors.value.map { it.id }.toMutableSet()
 
+                // Fold token storms into at most 12.5 frames/s before any DTO is built.
                 val conversationEvents = combine(
                     chatService.getConversationFlow(uuid),
                     chatService
@@ -406,8 +410,11 @@ fun Route.conversationRoutes(
                         .map { it != null }
                         .distinctUntilChanged()
                 ) { conversation, isGenerating ->
-                    ConversationStreamPayload.Conversation(conversation.toDto(isGenerating))
-                }
+                    ConversationStreamPayload.ConversationState(
+                        value = conversation,
+                        isGenerating = isGenerating,
+                    )
+                }.coalescedFrames(CONVERSATION_STREAM_FRAME_MILLIS)
 
                 val errorEvents = chatService.errors.map { errors ->
                     errors
@@ -424,33 +431,46 @@ fun Route.conversationRoutes(
 
                 merge(conversationEvents, errorEvents).collect { payload ->
                     when (payload) {
-                        is ConversationStreamPayload.Conversation -> {
-                            sequence += 1
-                            val currentDto = payload.value
-                            val nodeDiff = previousDto?.singleNodeDiffOrNull(currentDto)
-                            if (nodeDiff != null) {
-                                val json = JsonInstant.encodeToString(
-                                    ConversationNodeUpdateEvent(
-                                        seq = sequence,
-                                        conversationId = currentDto.id,
-                                        nodeId = nodeDiff.node.id,
-                                        nodeIndex = nodeDiff.nodeIndex,
-                                        node = nodeDiff.node,
-                                        updateAt = currentDto.updateAt,
-                                        isGenerating = currentDto.isGenerating
+                        is ConversationStreamPayload.ConversationState -> {
+                            val frame = conversationStreamFrame(
+                                previous = previousConversation,
+                                previousIsGenerating = previousIsGenerating,
+                                current = payload.value,
+                                isGenerating = payload.isGenerating,
+                            )
+                            previousConversation = payload.value
+                            previousIsGenerating = payload.isGenerating
+
+                            when (frame) {
+                                is ConversationStreamFrame.NodeUpdate -> {
+                                    sequence += 1
+                                    val json = JsonInstant.encodeToString(
+                                        ConversationNodeUpdateEvent(
+                                            seq = sequence,
+                                            conversationId = payload.value.id.toString(),
+                                            nodeId = frame.node.id,
+                                            nodeIndex = frame.nodeIndex,
+                                            node = frame.node,
+                                            updateAt = frame.updateAt,
+                                            isGenerating = frame.isGenerating
+                                        )
                                     )
-                                )
-                                send(data = json, event = "node_update")
-                            } else {
-                                val json = JsonInstant.encodeToString(
-                                    ConversationSnapshotEvent(
-                                        seq = sequence,
-                                        conversation = currentDto
+                                    send(data = json, event = "node_update")
+                                }
+
+                                is ConversationStreamFrame.Snapshot -> {
+                                    sequence += 1
+                                    val json = JsonInstant.encodeToString(
+                                        ConversationSnapshotEvent(
+                                            seq = sequence,
+                                            conversation = frame.conversation
+                                        )
                                     )
-                                )
-                                send(data = json, event = "snapshot")
+                                    send(data = json, event = "snapshot")
+                                }
+
+                                ConversationStreamFrame.Unchanged -> Unit
                             }
-                            previousDto = currentDto
                         }
 
                         is ConversationStreamPayload.BatchErrors -> {
@@ -471,7 +491,11 @@ fun Route.conversationRoutes(
 }
 
 private sealed interface ConversationStreamPayload {
-    data class Conversation(val value: ConversationDto) : ConversationStreamPayload
+    data class ConversationState(
+        val value: Conversation,
+        val isGenerating: Boolean,
+    ) : ConversationStreamPayload
+
     data class BatchErrors(val messages: List<String>) : ConversationStreamPayload
 }
 

@@ -1,8 +1,11 @@
 package me.rerere.myagent.ui.pages.chat
 
 import androidx.activity.ComponentActivity
+import androidx.lifecycle.viewmodel.compose.LocalViewModelStoreOwner
+import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -19,8 +22,11 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -37,17 +43,23 @@ import dev.chrisbanes.haze.glass.hazeGlass
 import kotlinx.coroutines.launch
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Cancel01
+import me.rerere.hugeicons.stroke.DiceFaces01
 import me.rerere.hugeicons.stroke.Image02
 import me.rerere.hugeicons.stroke.LanguageCircle
 import me.rerere.hugeicons.stroke.LeftToRightListBullet
 import me.rerere.hugeicons.stroke.Menu03
 import me.rerere.hugeicons.stroke.MessageAdd01
+import me.rerere.hugeicons.stroke.MoreHorizontal
+import me.rerere.hugeicons.stroke.UserGroup
 import me.rerere.hugeicons.stroke.Video01
 import me.rerere.myagent.R
 import me.rerere.myagent.data.datastore.Settings
+import me.rerere.myagent.data.datastore.getCurrentAssistant
 import me.rerere.myagent.data.datastore.resolveChatModel
 import me.rerere.myagent.data.model.Conversation
 import me.rerere.myagent.data.usage.TurnFooter
+import me.rerere.myagent.ui.components.ui.AppDropdownMenu
+import me.rerere.myagent.ui.components.ui.AppMenuEntry
 import me.rerere.myagent.ui.components.ui.cleanHeaderShape
 import me.rerere.myagent.ui.components.ui.cleanPanelFill
 import me.rerere.myagent.ui.components.ui.cleanPanelOutline
@@ -67,6 +79,11 @@ import org.koin.androidx.compose.koinViewModel
  * renames, the buttons open the drawer, toggle the preview list and start a new chat. The
  * buttons are a size smaller than the regular bar's ([CLEAN_TOP_BAR_BUTTON_DP] touch,
  * [CLEAN_TOP_BAR_ICON_DP] icon), leaving the title more room.
+ *
+ * Only the two high-frequency actions stay visible; the tools, the tabletop-state sheet and the
+ * group-chat participants live in the overflow menu at the end. Six discs in a row squeezed the
+ * title into a few characters on narrow screens, and participants had no visible entry at all
+ * (long-press on the title only).
  */
 @Composable
 internal fun CleanTopBar(
@@ -79,13 +96,71 @@ internal fun CleanTopBar(
     onClickMenu: () -> Unit,
     onNewChat: () -> Unit,
     onOpenTool: (ChatToolEntry) -> Unit,
+    onOpenTrpgState: () -> Unit,
+    onEditParticipants: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     val toaster = LocalToaster.current
     // Same rename dialog state as the regular bar and the drawer's Rename item.
-    val activity = LocalContext.current as ComponentActivity
-    val drawerVm: ChatDrawerVM = koinViewModel(viewModelStoreOwner = activity)
+    // koinViewModel needs a ViewModelStoreOwner; LocalActivity is typed as Activity, which does
+    // not implement it, so ask Compose for the owner directly.
+    val viewModelStoreOwner = requireNotNull(LocalViewModelStoreOwner.current) {
+        "CleanTopBar needs a ViewModelStoreOwner host"
+    }
+    val drawerVm: ChatDrawerVM = koinViewModel(viewModelStoreOwner = viewModelStoreOwner)
     val editTitleWarning = stringResource(R.string.chat_page_edit_title_warning)
+
+    // 只保留两个高频动作在栏上；三工具 + 跑团 + 参与者收进溢出菜单，标题才有伸展空间。
+    // 参与者此前只能长按标题触发（无任何可见入口），现在从菜单进入，长按仍然有效。
+    var overflowExpanded by remember { mutableStateOf(false) }
+    val trpgStateInjection = settings.getCurrentAssistant().trpgStateInjection
+    val moreLabel = stringResource(R.string.chat_page_menu_more)
+    val overflowItems = listOfNotNull(
+        AppMenuEntry(
+            text = stringResource(R.string.chat_page_menu_participants),
+            icon = HugeIcons.UserGroup,
+            onClick = {
+                overflowExpanded = false
+                onEditParticipants()
+            },
+        ),
+        if (trpgStateInjection) {
+            AppMenuEntry(
+                text = stringResource(R.string.trpg_sheet_title),
+                icon = HugeIcons.DiceFaces01,
+                onClick = {
+                    overflowExpanded = false
+                    onOpenTrpgState()
+                },
+            )
+        } else {
+            null
+        },
+        AppMenuEntry(
+            text = stringResource(R.string.chat_page_menu_ai_translator),
+            icon = HugeIcons.LanguageCircle,
+            onClick = {
+                overflowExpanded = false
+                onOpenTool(ChatToolEntry.Translator)
+            },
+        ),
+        AppMenuEntry(
+            text = stringResource(R.string.chat_page_menu_image_generation),
+            icon = HugeIcons.Image02,
+            onClick = {
+                overflowExpanded = false
+                onOpenTool(ChatToolEntry.ImageGen)
+            },
+        ),
+        AppMenuEntry(
+            text = stringResource(R.string.chat_page_menu_video_generation),
+            icon = HugeIcons.Video01,
+            onClick = {
+                overflowExpanded = false
+                onOpenTool(ChatToolEntry.VideoGen)
+            },
+        ),
+    )
 
     TopAppBar(
         // Shorter than the 64dp default so the panel takes less of the photo. The status-bar inset
@@ -112,13 +187,16 @@ internal fun CleanTopBar(
             val model = settings.resolveChatModel(conversation.chatModelId, conversation.assistantId)
             Column(
                 modifier = Modifier
-                    .clickable {
-                        if (conversation.messageNodes.isNotEmpty()) {
-                            drawerVm.requestRenameConversation(conversation)
-                        } else {
-                            toaster.show(editTitleWarning, type = ToastType.Warning)
-                        }
-                    }
+                    .combinedClickable(
+                        onClick = {
+                            if (conversation.messageNodes.isNotEmpty()) {
+                                drawerVm.requestRenameConversation(conversation)
+                            } else {
+                                toaster.show(editTitleWarning, type = ToastType.Warning)
+                            }
+                        },
+                        onLongClick = onEditParticipants,
+                    )
                     .padding(horizontal = 4.dp, vertical = 2.dp),
             ) {
                 Text(
@@ -160,36 +238,6 @@ internal fun CleanTopBar(
         },
         actions = {
             CleanTopBarButtonSize {
-                IconButton(
-                    onClick = { onOpenTool(ChatToolEntry.Translator) },
-                    modifier = Modifier.size(CLEAN_TOP_BAR_BUTTON_DP.dp),
-                ) {
-                    Icon(
-                        HugeIcons.LanguageCircle,
-                        stringResource(R.string.chat_page_menu_ai_translator),
-                        modifier = Modifier.size(CLEAN_TOP_BAR_ICON_DP.dp),
-                    )
-                }
-                IconButton(
-                    onClick = { onOpenTool(ChatToolEntry.ImageGen) },
-                    modifier = Modifier.size(CLEAN_TOP_BAR_BUTTON_DP.dp),
-                ) {
-                    Icon(
-                        HugeIcons.Image02,
-                        stringResource(R.string.chat_page_menu_image_generation),
-                        modifier = Modifier.size(CLEAN_TOP_BAR_ICON_DP.dp),
-                    )
-                }
-                IconButton(
-                    onClick = { onOpenTool(ChatToolEntry.VideoGen) },
-                    modifier = Modifier.size(CLEAN_TOP_BAR_BUTTON_DP.dp),
-                ) {
-                    Icon(
-                        HugeIcons.Video01,
-                        stringResource(R.string.chat_page_menu_video_generation),
-                        modifier = Modifier.size(CLEAN_TOP_BAR_ICON_DP.dp),
-                    )
-                }
                 IconButton(onClick = onClickMenu, modifier = Modifier.size(CLEAN_TOP_BAR_BUTTON_DP.dp)) {
                     Icon(
                         if (previewMode) HugeIcons.Cancel01 else HugeIcons.LeftToRightListBullet,
@@ -202,6 +250,23 @@ internal fun CleanTopBar(
                         HugeIcons.MessageAdd01,
                         stringResource(R.string.chat_page_new_message),
                         modifier = Modifier.size(CLEAN_TOP_BAR_ICON_DP.dp),
+                    )
+                }
+                Box {
+                    IconButton(
+                        onClick = { overflowExpanded = true },
+                        modifier = Modifier.size(CLEAN_TOP_BAR_BUTTON_DP.dp),
+                    ) {
+                        Icon(
+                            HugeIcons.MoreHorizontal,
+                            moreLabel,
+                            modifier = Modifier.size(CLEAN_TOP_BAR_ICON_DP.dp),
+                        )
+                    }
+                    AppDropdownMenu(
+                        expanded = overflowExpanded,
+                        onDismissRequest = { overflowExpanded = false },
+                        items = overflowItems,
                     )
                 }
             }

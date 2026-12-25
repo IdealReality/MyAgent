@@ -35,10 +35,26 @@ class TrpgStateReminderTransformer(
         ctx: TransformerContext,
         messages: List<UIMessage>,
     ): List<UIMessage> {
-        if (!ctx.assistant.trpgStateInjection) return messages
+        if (!ctx.assistant.trpgStateInjection) {
+            // 关掉跑团模式时工具面里没有 trpg_*，但提示词可能仍在要求调用它们。
+            // 这是静默失效：模型只能编点数，而聊天记录看起来完全正常。
+            return trpgPromptMismatchReminder(ctx.assistant.systemPrompt)
+                ?.let { injectContextReminder(messages, it) }
+                ?: messages
+        }
+        // 每个助手一份跑团状态：KV 键按 assistant:<id> 分区，主助手/其他跑团助手互不可见。
+        val namespace = me.rerere.myagent.plugin.PluginKvScope.assistant(ctx.assistant.id)
+        val kvFile = File(File(pluginsDir, KV_DIR_NAME), "$DEFAULT_PLUGIN_ID.json")
+        // 一次性把升级前的「全局」状态归到这个助手名下（幂等）。放在注入前：本轮的工具调用
+        // 会写分区键，晚于这里的迁移就会读不到旧状态。每轮只判断一次，避免重复读文件——
+        // 迁移成功后同一进程内不再尝试。
+        if (adoptedScopes.add(kvFile.absolutePath + '\u0000' + namespace)) {
+            adoptUnscopedTrpgState(kvFile, namespace)
+        }
         val block = buildTrpgStateBlock(
-            kvFile = File(File(pluginsDir, KV_DIR_NAME), "$DEFAULT_PLUGIN_ID.json"),
+            kvFile = kvFile,
             maxChars = maxChars,
+            namespace = namespace,
         ) ?: return messages
         return injectContextReminder(messages, block)
     }
@@ -58,13 +74,64 @@ private val lenientJson = Json { ignoreUnknownKeys = true }
  * no tabletop state worth injecting. Kept file-based (not store-based) so the transformer
  * needs no dependency on the plugin registry and can run on any dispatcher.
  */
-internal fun buildTrpgStateBlock(kvFile: File, maxChars: Int): String? {
+/**
+ * 进程内已完成迁移的「文件 + 分区」组合。迁移本身幂等，这一层只是为了每轮不再读一次文件。
+ */
+private val adoptedScopes = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+/**
+ * 把升级前那份「全局」跑团状态一次性归到 [namespace] 名下，返回迁移的键数。
+ *
+ * 规则是「第一个来认领的助手拿走」：旧数据只有一份，复制给每个助手等于保留串台。
+ * 幂等——目标分区已有任何键时什么都不做；写盘用临时文件 + rename，避免半写。
+ */
+internal fun adoptUnscopedTrpgState(kvFile: File, namespace: String?): Int {
+    if (namespace.isNullOrBlank() || !kvFile.isFile) return 0
+    val obj = runCatching { lenientJson.parseToJsonElement(kvFile.readText()).jsonObject }
+        .getOrNull() ?: return 0
+    val sep = me.rerere.myagent.plugin.PluginKvScope.SEPARATOR
+    val legacy = obj.keys.filter { sep !in it }
+    if (legacy.isEmpty()) return 0
+    val prefix = "$namespace$sep"
+    if (obj.keys.any { it.startsWith(prefix) }) return 0
+
+    val out = obj.toMutableMap()
+    legacy.forEach { key ->
+        out["$prefix$key"] = obj.getValue(key)
+        out.remove(key)
+    }
+    val tmp = File(kvFile.parentFile, "${kvFile.name}.tmp")
+    return runCatching {
+        tmp.writeText(
+            lenientJson.encodeToString(
+                kotlinx.serialization.json.JsonObject.serializer(),
+                kotlinx.serialization.json.JsonObject(out),
+            ),
+        )
+        // Windows 上 File.renameTo 不能覆盖已存在的目标文件，用 Files.move(REPLACE_EXISTING)。
+        java.nio.file.Files.move(
+            tmp.toPath(),
+            kvFile.toPath(),
+            java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+        )
+        legacy.size
+    }.getOrElse {
+        tmp.delete()
+        0
+    }
+}
+
+internal fun buildTrpgStateBlock(kvFile: File, maxChars: Int, namespace: String? = null): String? {
     if (!kvFile.isFile) return null
     val kv = runCatching { lenientJson.parseToJsonElement(kvFile.readText()).jsonObject }
         .getOrNull() ?: return null
 
+    // 只认本分区的键：`assistant:<id>\u0001trpg.scene`。没有 fallback 到全局键——
+    // fallback 会让两个跑团助手读到同一张角色卡，正是要修的那个 bug。
     fun raw(key: String): String? =
-        (kv[key] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
+        (kv[me.rerere.myagent.plugin.PluginKvScope.key(namespace, key)] as? JsonPrimitive)
+            ?.contentOrNull
+            ?.takeIf { it.isNotBlank() }
 
     val scene = raw("trpg.scene")?.let { runCatching { lenientJson.parseToJsonElement(it).jsonObject }.getOrNull() }
     val sheets = raw("trpg.sheets")?.let { runCatching { lenientJson.parseToJsonElement(it).jsonObject }.getOrNull() }
@@ -186,6 +253,29 @@ private fun renderSheetLine(name: String, sheet: JsonObject): String {
         )
     }
     return line.toString()
+}
+
+private val TRPG_TOOL_NAME_RE = Regex("""\btrpg_(dice|sheet|scene|save)\b""")
+
+/**
+ * 提示词与开关不一致时的兜底提醒（纯函数，便于单测）。
+ *
+ * [me.rerere.myagent.data.model.Assistant.trpgStateInjection] 同时决定状态快照注入**和**
+ * `trpg_*` 工具面（见 `PluginToolVisibility`），所以「提示词要求调用 trpg_dice、开关却关着」
+ * 是一种静默失效：工具不在请求里，模型只能编点数，而聊天记录看起来完全正常。
+ * 每轮多花一行 token，把这件事明确说出来，比让玩家事后发现点数对不上便宜得多。
+ *
+ * 只认四个精确工具名，不认 `trpg_` 前缀——用户可能在正文里写 `trpg_notes` 之类。
+ */
+internal fun trpgPromptMismatchReminder(systemPrompt: String): String? {
+    if (systemPrompt.isBlank()) return null
+    if (!TRPG_TOOL_NAME_RE.containsMatchIn(systemPrompt)) return null
+    return "<trpg_setup>\n" +
+        "本助手的提示词要求使用 trpg_dice / trpg_sheet / trpg_scene / trpg_save，" +
+        "但「跑团状态快照」开关没开，这四个工具本轮不在工具列表里。" +
+        "需要掷骰或改状态时不要编造点数：告诉玩家到「助手设置 → 高级/实验」打开「跑团状态快照」，" +
+        "等他确认后再继续。\n" +
+        "</trpg_setup>"
 }
 
 private fun renderRollLine(roll: JsonObject?): String? {

@@ -64,6 +64,15 @@ class LocalToolGroupPolicyTest {
     }
 
     @Test
+    fun `media generation stays direct so a text model can schedule it`() {
+        // A chat model that cannot see images only learns it can make one by seeing the tool.
+        // Catalogued behind tool_search, the trigger phrase "画个图" has to first guess a search
+        // query — the round trip is what this exemption buys back.
+        assertFalse(LocalToolGroupPolicy.isCatalogued(LocalToolOption.ImageGeneration))
+        assertFalse(LocalToolGroupPolicy.isCatalogued(LocalToolOption.VideoGeneration))
+    }
+
+    @Test
     fun `an empty option list yields two empty sides`() {
         val partition = LocalToolGroupPolicy.partition(emptyList())
         assertTrue(partition.direct.isEmpty())
@@ -74,9 +83,11 @@ class LocalToolGroupPolicyTest {
     fun `the direct set is small enough to stay a cheap prefix`() {
         // A guard against future drift: the whole point is that the always-on surface stays
         // small. If this trips, the new entry needs a justification, not a bigger bound.
+        // 12 -> 13 (2026-11-20): VectorIndex, because gating `vector_search` behind a
+        // `tool_search` round-trip defeats the reason the group is turned on.
         assertTrue(
             "ALWAYS_DIRECT grew to ${LocalToolGroupPolicy.ALWAYS_DIRECT.size} groups",
-            LocalToolGroupPolicy.ALWAYS_DIRECT.size <= 12,
+            LocalToolGroupPolicy.ALWAYS_DIRECT.size <= 13,
         )
     }
 }

@@ -35,7 +35,7 @@ class RequestLoggingInterceptor : Interceptor {
             Logging.logRequest(
                 LogEntry.RequestLog(
                     tag = "HTTP",
-                    url = request.url.toString(),
+                    url = redactSensitiveUrl(request.url),
                     method = request.method,
                     requestHeaders = requestHeaders,
                     requestBody = requestBody,
@@ -54,7 +54,7 @@ class RequestLoggingInterceptor : Interceptor {
         Logging.logRequest(
             LogEntry.RequestLog(
                 tag = "HTTP",
-                url = request.url.toString(),
+                url = redactSensitiveUrl(request.url),
                 method = request.method,
                 requestHeaders = requestHeaders,
                 requestBody = requestBody,
@@ -70,17 +70,34 @@ class RequestLoggingInterceptor : Interceptor {
         return response
     }
 
-    private fun okhttp3.Headers.toMap(): Map<String, String> {
-        return names().associateWith { name ->
-            if (name.equals("Proxy-Authorization", ignoreCase = true) ||
-                name.equals("Authorization", ignoreCase = true) ||
-                name.equals("x-api-key", ignoreCase = true) ||
-                name.equals("api-key", ignoreCase = true)
-            ) {
-                "██"
-            } else {
-                get(name) ?: ""
-            }
+    private fun okhttp3.Headers.toMap(): Map<String, String> = redactSensitiveHeaders(this)
+}
+
+/**
+ * Header names that carry credentials, matched by substring.
+ *
+ * The previous exact-name list covered four headers, so `x-goog-api-key`, `x-auth-token` and any
+ * user-defined credential header were written in clear to both the on-disk log and logcat.
+ */
+private val SENSITIVE_HEADER_PARTS = listOf(
+    "authorization", "api-key", "apikey", "token", "secret", "password", "cookie",
+)
+
+internal fun redactSensitiveUrl(url: okhttp3.HttpUrl): String = url.newBuilder().apply {
+    for (name in url.queryParameterNames) {
+        val lower = name.lowercase()
+        if (SENSITIVE_QUERY_PARTS.any(lower::contains)) {
+            setQueryParameter(name, "██")
         }
     }
-}
+}.build().toString()
+
+private val SENSITIVE_QUERY_PARTS = listOf(
+    "key", "token", "secret", "password", "passphrase", "signature", "credential",
+)
+
+internal fun redactSensitiveHeaders(headers: okhttp3.Headers): Map<String, String> =
+    headers.names().associateWith { name ->
+        val lower = name.lowercase()
+        if (SENSITIVE_HEADER_PARTS.any(lower::contains)) "██" else headers[name] ?: ""
+    }

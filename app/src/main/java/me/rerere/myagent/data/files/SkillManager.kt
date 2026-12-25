@@ -23,6 +23,20 @@ class SkillManager(
          * and the `use_skill` read paths in SkillsTools) rather than silently loaded.
          */
         const val MAX_SKILL_FILE_BYTES: Long = 512L * 1024L
+
+        /** Sentinel: a built-in skill carrying this file was edited and must not be overwritten. */
+        private const val USER_MODIFIED_MARKER = ".user-modified"
+
+        /**
+         * Snapshots taken right before a re-seed overwrites a built-in skill.
+         * Lives under the skills root (not filesDir top level) so the workspace mount
+         * /skills can see it and the agent can diff/restore without a side channel.
+         * The leading dot keeps skillDirsIn() from treating it as a skill.
+         */
+        private const val BACKUP_DIR_NAME = ".backups"
+
+        /** How many backups to keep per skill. */
+        private const val BACKUP_KEEP = 5
     }
 
     /** Thrown by [readCached] when a skill file exceeds [MAX_SKILL_FILE_BYTES]. */
@@ -37,12 +51,17 @@ class SkillManager(
 
     fun listSkills(): List<SkillMetadata> {
         val skillsDir = getSkillsDir()
+        // Resolved once per listing: this is what marks a skill as a *system skill*
+        // (shipped in assets/default-skills/, reinstalled by reinstallBundledSkill and
+        // pinned out of the grouping UI), so it must come from the asset list rather than
+        // a second hard-coded name table.
+        val bundled = bundledSkillNames()
         return skillsDir.listFiles()
             ?.filter { it.isDirectory }
             ?.mapNotNull { dir ->
                 val skillFile = dir.resolve("SKILL.md")
                 if (!skillFile.exists()) return@mapNotNull null
-                parseSkillFile(skillFile, dir)
+                parseSkillFile(skillFile, dir, isBundled = dir.name in bundled)
             }
             ?: emptyList()
     }
@@ -108,7 +127,7 @@ class SkillManager(
         val skillDir = resolveSkillDir(skillName) ?: return null
         val skillFile = skillDir.resolve("SKILL.md")
         if (!skillFile.exists()) return null
-        return parseSkillFile(skillFile, skillDir)
+        return parseSkillFile(skillFile, skillDir, isBundled = skillName in bundledSkillNames())
     }
 
     /**
@@ -165,7 +184,11 @@ class SkillManager(
             return null
         }
         val skillDir = resolveSkillDir(name) ?: return null
-        return parseSkillFile(skillDir.resolve("SKILL.md"), skillDir)
+        return parseSkillFile(
+            skillDir.resolve("SKILL.md"),
+            skillDir,
+            isBundled = name in bundledSkillNames(),
+        )
     }
 
     suspend fun deleteSkill(name: String): Boolean = withContext(Dispatchers.IO) {
@@ -179,13 +202,6 @@ class SkillManager(
         if (deleted) {
             settingsStore.update { settings ->
                 settings.copy(
-                    assistants = settings.assistants.map { assistant ->
-                        if (assistant.enabledSkills.contains(name)) {
-                            assistant.copy(enabledSkills = assistant.enabledSkills - name)
-                        } else {
-                            assistant
-                        }
-                    },
                     // #84: record the deletion outside the (now-gone) skill directory so
                     // seedDefaultSkillsIfNeeded can tell "never seeded" apart from
                     // "seeded, then deleted" and does not silently re-create it.
@@ -201,6 +217,48 @@ class SkillManager(
     }
 
     /**
+     * 覆写一个技能里的文件（默认 SKILL.md），并打上 `.user-modified`。
+     *
+     * 标记是这套「让模型自己改技能」能成立的关键：`seedDefaultSkillsIfNeeded` 的判据是
+     * 「bundledHash == storedHash 就跳过，否则重写」，模型改完正文、下次启动就会被
+     * assets 覆盖回去；有这个标记才会被当成「用户改过的」保留。恢复系统版走
+     * [reinstallBundledSkill]（它会删掉标记并重新 seed）。
+     *
+     * [relativePath] 必须在技能目录内：拒绝绝对路径与 `..`，并在写入前做 canonical 前缀校验，
+     * 免得模型写出 `../../../databases/x` 这种路径。
+     */
+    suspend fun writeSkillFile(
+        skillName: String,
+        relativePath: String = "SKILL.md",
+        content: String,
+    ): Result<File> = withContext(Dispatchers.IO) {
+        runCatching {
+            val skillDir = resolveSkillDir(skillName) ?: error("skill not found: $skillName")
+            val relative = relativePath.trim().trimStart('/')
+            require(relative.isNotEmpty()) { "path is empty" }
+            require(!relative.contains("..")) { "path must not contain '..'" }
+            require(content.toByteArray(Charsets.UTF_8).size <= MAX_SKILL_FILE_BYTES) {
+                "content exceeds ${MAX_SKILL_FILE_BYTES} bytes"
+            }
+            val target = File(skillDir, relative).canonicalFile
+            val rootPath = skillDir.canonicalFile.path
+            require(target.path == rootPath || target.path.startsWith(rootPath + File.separator)) {
+                "path escapes the skill directory: $relativePath"
+            }
+            target.parentFile?.mkdirs()
+            target.writeText(content, Charsets.UTF_8)
+            // mtime+长度的缓存键在「改一个字、长度不变」时会命中旧值，显式踢掉。
+            bodyCache.remove(target.absolutePath)
+            File(skillDir, USER_MODIFIED_MARKER).writeText(
+                "modified_at=${System.currentTimeMillis()}\n",
+                Charsets.UTF_8,
+            )
+            Log.i(TAG, "writeSkillFile: $skillName/$relative (${content.length} chars)")
+            target
+        }
+    }
+
+    /**
      * Clear [name]'s deletion record (if any) and reseed, so a deliberate reinstall from
      * the skill catalog restores a bundled skill the user previously deleted (#84). A no-op
      * data-wise for a skill that was never deleted; the reseed pass below is still safe to
@@ -210,32 +268,10 @@ class SkillManager(
         settingsStore.update { settings ->
             settings.copy(deletedBundledSkills = settings.deletedBundledSkills - name)
         }
+        // "Reinstall" is an explicit request to restore the bundled version, so drop the
+        // user-modified marker first; otherwise the re-seed is skipped and this is a no-op.
+        resolveSkillDir(name)?.resolve(USER_MODIFIED_MARKER)?.delete()
         seedDefaultSkillsIfNeeded()
-    }
-
-    /**
-     * 清理所有助手 enabledSkills 中已不存在于磁盘的技能名。
-     *
-     * 当用户在 App 外直接删除 /skills/ 目录下的技能时，不会走 [deleteSkill] 的清理逻辑，
-     * 导致 enabledSkills 残留"幽灵"技能名，使扩展入口角标计数偏大。
-     */
-    suspend fun pruneOrphanedEnabledSkills(): List<SkillMetadata> = withContext(Dispatchers.IO) {
-        val skills = listSkills()
-        val existing = skills.mapTo(HashSet()) { it.name }
-        settingsStore.update { settings ->
-            var changed = false
-            val newAssistants = settings.assistants.map { assistant ->
-                val pruned = assistant.enabledSkills.filterTo(LinkedHashSet()) { it in existing }
-                if (pruned.size != assistant.enabledSkills.size) {
-                    changed = true
-                    assistant.copy(enabledSkills = pruned)
-                } else {
-                    assistant
-                }
-            }
-            if (changed) settings.copy(assistants = newAssistants) else settings
-        }
-        skills
     }
 
     fun getSkillDir(skillName: String): File? = resolveSkillDir(skillName)
@@ -256,6 +292,43 @@ class SkillManager(
      * on-disk `.core-bundled-hash` sentinel without re-deriving the hashing algorithm.
      */
     fun bundledSkillAssetHash(skillName: String): String = computeBundledSkillHash("default-skills", skillName)
+
+    /**
+     * Rewrite (or insert) the `category:` frontmatter field of [skillName]'s SKILL.md.
+     *
+     * This is the write half of the progressive surface: the model may re-file a skill it
+     * judged mislabelled (`skill_classify`), and the UI edits the same line. The file is
+     * rewritten in place with the mtime cache invalidated, and — deliberately — **without**
+     * the `.user-modified` marker: a category is metadata, not an edit of the skill body, and
+     * marking a bundled skill as user-modified would freeze it out of app updates.
+     *
+     * Callers must refuse bundled skills (the app owns them); [SkillManager] only enforces
+     * that the file exists and that the result parses.
+     */
+    suspend fun setSkillCategory(skillName: String, category: String): Result<String> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val normalized = normalizeSkillCategory(category)
+                    ?: error("category is empty")
+                require(normalized.length <= 40) { "category must be 40 characters or fewer" }
+                val skillDir = resolveSkillDir(skillName) ?: error("skill not found: $skillName")
+                val file = skillDir.resolve("SKILL.md")
+                require(file.exists()) { "SKILL.md missing for $skillName" }
+                val raw = readCached(file)
+                val updated = SkillFrontmatterParser.upsertField(raw, "category", normalized)
+                    ?: error("$skillName has no YAML frontmatter; add one before classifying it")
+                val parsed = SkillFrontmatterParser.parse(updated)
+                require(parsed["name"]?.isNotBlank() == true) { "rewrite would lose the skill name" }
+                require(normalizeSkillCategory(parsed["category"]) == normalized) {
+                    "category round-trip failed: wrote '$normalized' but YAML reads back " +
+                        "'${parsed["category"]}'"
+                }
+                file.writeText(updated, Charsets.UTF_8)
+                bodyCache.remove(file.absolutePath)
+                Log.i(TAG, "setSkillCategory: $skillName -> $normalized")
+                normalized
+            }
+        }
 
     fun saveSkillFile(skillName: String, relativePath: String, content: String): Boolean {
         val skillDir = resolveSkillDir(skillName) ?: return false
@@ -324,24 +397,6 @@ class SkillManager(
     }
 
     /**
-     * 应用自带的 persona skill（agent-core / autonomous-agent）已从 APK 移除。
-     * 老设备的 files/skills 里还留着它们的目录，会继续把旧提示词喂给模型，
-     * 这里每次启动清扫一次；目录不存在时是空操作。
-     */
-    private fun purgeRemovedBundledSkills() {
-        runCatching {
-            val skillsDir = getSkillsDir()
-            REMOVED_BUNDLED_SKILLS.forEach { name ->
-                val dir = SkillPaths.resolveSkillDir(skillsDir, name) ?: return@forEach
-                if (!dir.exists()) return@forEach
-                if (dir.deleteRecursively()) {
-                    Log.i(TAG, "purgeRemovedBundledSkills: removed $name")
-                }
-            }
-        }.onFailure { Log.w(TAG, "purgeRemovedBundledSkills failed", it) }
-    }
-
-    /**
      * Copy any default skills bundled in `assets/default-skills/<name>/` into the user's
      * filesDir on first launch, but only if they have not already been installed before.
      * "Before" is tracked with a sentinel marker file inside each seeded skill so subsequent
@@ -349,7 +404,6 @@ class SkillManager(
      * delete a default skill and we will not silently re-install it.
      */
     suspend fun seedDefaultSkillsIfNeeded() {
-        purgeRemovedBundledSkills()
         val assetRoot = "default-skills"
         val assetMgr = context.assets
         val skillNames = try {
@@ -395,6 +449,14 @@ class SkillManager(
                     deletedByUser = deletedByUser,
                 )
                 if (decision == SeedDecision.SKIP) continue
+                if (targetDir.resolve(USER_MODIFIED_MARKER).exists()) {
+                    Log.i(TAG, "seedDefaultSkillsIfNeeded: core skill $skillName is user-modified, keep it")
+                    continue
+                }
+                if (!backupSkillDirBeforeReseed(targetDir, skillName)) {
+                    Log.e(TAG, "seedDefaultSkillsIfNeeded: backup failed for core skill $skillName, skip re-seed")
+                    continue
+                }
                 try {
                     if (targetDir.exists()) targetDir.deleteRecursively()
                     copyAssetSkill(assetRoot, skillName, targetDir)
@@ -425,6 +487,14 @@ class SkillManager(
                 deletedByUser = deletedByUser,
             )
             if (decision == SeedDecision.SKIP) continue
+            if (targetDir.resolve(USER_MODIFIED_MARKER).exists()) {
+                Log.i(TAG, "seedDefaultSkillsIfNeeded: $skillName is user-modified, keep it")
+                continue
+            }
+            if (!backupSkillDirBeforeReseed(targetDir, skillName)) {
+                Log.e(TAG, "seedDefaultSkillsIfNeeded: backup failed for $skillName, skip re-seed")
+                continue
+            }
             try {
                 if (targetDir.exists()) targetDir.deleteRecursively()
                 copyAssetSkill(assetRoot, skillName, targetDir)
@@ -434,6 +504,31 @@ class SkillManager(
             } catch (e: Exception) {
                 Log.w(TAG, "seedDefaultSkillsIfNeeded: failed to seed $skillName", e)
             }
+        }
+    }
+
+    /**
+     * Copies [dir] to `<skills>/.backups/<name>/<yyyyMMdd-HHmmss>/` before a re-seed pass
+     * overwrites it, keeping at most [BACKUP_KEEP] snapshots per skill.
+     *
+     * Returns false when the copy failed; callers MUST abort the overwrite in that case,
+     * otherwise the safety net silently degrades to "delete without backup".
+     */
+    private fun backupSkillDirBeforeReseed(dir: File, name: String): Boolean {
+        if (!dir.isDirectory || dir.listFiles().isNullOrEmpty()) return true
+        return runCatching {
+            val root = getSkillsDir().resolve(BACKUP_DIR_NAME).resolve(name)
+            var stamp = java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.US)
+                .format(java.util.Date())
+            while (root.resolve(stamp).exists()) stamp += "_"
+            dir.copyRecursively(root.resolve(stamp), overwrite = true)
+            root.listFiles()?.sortedBy { it.name }?.dropLast(BACKUP_KEEP)?.forEach {
+                it.deleteRecursively()
+            }
+            true
+        }.getOrElse {
+            Log.w(TAG, "backupSkillDirBeforeReseed($name) failed", it)
+            false
         }
     }
 
@@ -529,7 +624,11 @@ class SkillManager(
         return null
     }
 
-    private fun parseSkillFile(skillFile: File, skillDir: File): SkillMetadata? {
+    private fun parseSkillFile(
+        skillFile: File,
+        skillDir: File,
+        isBundled: Boolean,
+    ): SkillMetadata? {
         return runCatching {
             val content = skillFile.readText()
             val frontmatter = SkillFrontmatterParser.parse(content)
@@ -538,12 +637,16 @@ class SkillManager(
             SkillMetadata(
                 name = name,
                 description = description,
+                category = normalizeSkillCategory(frontmatter["category"])
+                    ?: normalizeSkillCategory(frontmatter.map("metadata")["category"])
+                    ?: if (isBundled) DEFAULT_BUNDLED_SKILL_CATEGORY else DEFAULT_USER_SKILL_CATEGORY,
                 compatibility = frontmatter["compatibility"]?.takeIf { it.isNotBlank() },
                 license = frontmatter["license"]?.takeIf { it.isNotBlank() },
                 allowedTools = frontmatter.list("allowed-tools"),
                 metadata = frontmatter.map("metadata"),
                 autoLoad = frontmatter.boolean("auto_load"),
                 autoLoadPath = frontmatter["auto_load_path"]?.takeIf { it.isNotBlank() },
+                isBundled = isBundled,
                 skillDir = skillDir,
             )
         }.getOrElse {
@@ -554,6 +657,23 @@ class SkillManager(
 }
 
 internal enum class SeedDecision { SKIP, SEED }
+
+/** Category of a skill that ships in `assets/default-skills/` and declares none. */
+internal const val DEFAULT_BUNDLED_SKILL_CATEGORY = "system"
+
+/** Category of a user-installed skill that declares none. */
+internal const val DEFAULT_USER_SKILL_CATEGORY = "general"
+
+/**
+ * Canonical form of a category label: trimmed, lowercase, whitespace runs collapsed to `-`.
+ * Null when the input is blank, so callers can uniformly fall back to a default. Kept pure and
+ * top-level so both the SKILL.md parser and `skill_classify` agree on what "the same category"
+ * means.
+ */
+internal fun normalizeSkillCategory(raw: String?): String? {
+    val value = raw?.trim()?.lowercase()?.replace(Regex("\\s+"), "-")
+    return value?.takeIf { it.isNotEmpty() }
+}
 
 /**
  * #84: the deletedBundledSkills set after [SkillManager.deleteSkill] deletes [deletedName].
@@ -614,6 +734,18 @@ data class SkillMetadata(
     val name: String,
     val description: String,
     /**
+     * Free-form grouping label used by the **progressive** skill surface: the system prompt
+     * carries only a category index (plus the few skills pinned by an assistant tag), and the
+     * model pulls the rest through `skill_search`.
+     *
+     * Source of truth, in order: frontmatter `category:`, `metadata: { category: … }`, then a
+     * default — [DEFAULT_BUNDLED_SKILL_CATEGORY] for a system skill (ships in
+     * `assets/default-skills/`) and [DEFAULT_USER_SKILL_CATEGORY] for anything else. Normalised
+     * lowercase, whitespace runs collapsed to `-`, so `"Device Automation"` and
+     * `"device-automation"` land in the same bucket.
+     */
+    val category: String = DEFAULT_USER_SKILL_CATEGORY,
+    /**
      * The spec's `compatibility` field: a short, human-readable description of the
      * environment the skill needs ("Requires git, docker and network access"). Free text —
      * the app shows it as a badge and never parses behaviour out of it.
@@ -639,7 +771,19 @@ data class SkillMetadata(
     val metadata: Map<String, String> = emptyMap(),
     val autoLoad: Boolean = false,
     val autoLoadPath: String? = null,
-    val skillDir: File,
+    /**
+     * True when this skill directory is backed by `assets/default-skills/`, i.e. it is a
+     * **system skill** the app ships and updates. Used by the Skills page to pin it in the
+     * locked "System skills" section and keep it out of user groups; [autoLoad] is a
+     * separate, stricter property (body inlined into every turn) that only `agent-core` has.
+     */
+    val isBundled: Boolean = false,
+    /**
+     * The skill's directory on disk. Defaults to the process working directory so a pure
+     * search/index test can describe a skill (`name` / `description` / `category`) without a
+     * temp folder; every production producer ([SkillManager.listSkills]) passes the real one.
+     */
+    val skillDir: File = File("."),
 ) {
     val skillFile: File get() = skillDir.resolve("SKILL.md")
 }
@@ -669,5 +813,3 @@ data class SkillContent(
     /** Spec `metadata` mapping (author / version / upstream link …), read-only. */
     val metadata: Map<String, String> = emptyMap(),
 )
-
-private val REMOVED_BUNDLED_SKILLS = setOf("agent-core", "autonomous-agent")

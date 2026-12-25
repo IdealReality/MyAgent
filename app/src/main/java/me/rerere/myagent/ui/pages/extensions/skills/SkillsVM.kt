@@ -7,20 +7,16 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import me.rerere.myagent.data.datastore.SkillGroup
-import me.rerere.myagent.data.datastore.SkillGroupRules
-import me.rerere.myagent.data.datastore.SettingsStore
 import me.rerere.myagent.data.files.SkillFrontmatterParser
 import me.rerere.myagent.data.files.SkillManager
 import me.rerere.myagent.data.files.SkillMetadata
-import kotlinx.coroutines.flow.SharingStarted
-import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.withTimeoutOrNull
-import kotlin.uuid.Uuid
 import me.rerere.myagent.skills.CatalogEntry
 import me.rerere.myagent.skills.SkillCatalog
 import me.rerere.myagent.skills.SkillUrlImporter
@@ -39,7 +35,6 @@ class SkillsVM(
     private val context: Context,
     private val skillManager: SkillManager,
     private val urlImporter: SkillUrlImporter,
-    private val settingsStore: SettingsStore,
 ) : ViewModel() {
 
     companion object {
@@ -60,15 +55,6 @@ class SkillsVM(
 
     /** Phase 19D — bundled catalog. Loaded lazily on first access. */
     val catalog: SkillCatalog by lazy { loadCatalogFromAssets(context) }
-
-    /** User-created skill groups, surfaced from settings; the page renders one section each. */
-    val skillGroups = settingsStore.settingsFlow
-        .map { it.skillGroups }
-        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
-
-    /** Full settings snapshot (assistants are needed by the group owner picker). */
-    val settings = settingsStore.settingsFlow
-        .stateIn(viewModelScope, SharingStarted.Eagerly, me.rerere.myagent.data.datastore.Settings.dummy())
 
     init {
         loadSkills()
@@ -94,163 +80,6 @@ class SkillsVM(
         viewModelScope.launch(Dispatchers.IO) {
             skillManager.deleteSkill(name)
             _skills.value = skillManager.listSkills()
-            // Drop the name from any group it belonged to so no group holds a phantom.
-            settingsStore.update { s ->
-                s.copy(skillGroups = SkillGroupRules.removeFromGroup(s.skillGroups, name))
-            }
-        }
-    }
-
-    // ---- Skill groups -------------------------------------------------------
-
-    /**
-     * Create a group named [name] holding [skillNames]; each skill leaves any previous group.
-     * [ownerAssistantId] = null → shared with every assistant; otherwise that assistant's
-     * private group.
-     */
-    fun createGroup(
-        name: String,
-        skillNames: Set<String>,
-        ownerAssistantId: String? = null,
-    ) {
-        val trimmed = name.trim()
-        if (trimmed.isBlank()) return
-        viewModelScope.launch(Dispatchers.IO) {
-            settingsStore.update { s ->
-                val pulled = skillNames.fold(s.skillGroups) { acc, n ->
-                    SkillGroupRules.removeFromGroup(acc, n)
-                }
-                s.copy(
-                    skillGroups = pulled + SkillGroup(
-                        id = Uuid.random().toString(),
-                        name = trimmed,
-                        skillNames = skillNames.sorted(),
-                        ownerAssistantId = ownerAssistantId?.takeIf { it.isNotBlank() },
-                    ),
-                )
-            }
-        }
-    }
-
-    /** Move a group to the other side of the shared/private divide (null = shared). */
-    fun setGroupOwner(groupId: String, ownerAssistantId: String?) {
-        viewModelScope.launch(Dispatchers.IO) {
-            settingsStore.update { s ->
-                s.copy(
-                    skillGroups = SkillGroupRules.setGroupOwner(
-                        s.skillGroups,
-                        groupId,
-                        ownerAssistantId?.takeIf { it.isNotBlank() },
-                    )
-                )
-            }
-        }
-    }
-
-    /**
-     * Persist a complete drag result in ONE settings write: group order, per-group member
-     * order, and the ungrouped display order. Everything the drag touched is committed
-     * atomically, so the UI never observes a half-applied layout.
-     */
-    fun setSkillLayout(
-        groupOrder: List<String>,
-        memberOrders: Map<String, List<String>>,
-        ungroupedOrder: List<String>,
-    ) {
-        viewModelScope.launch(Dispatchers.IO) {
-            settingsStore.update { s ->
-                val groupRank = groupOrder.withIndex().associate { (i, id) -> id to i }
-                val groups = s.skillGroups
-                    .sortedBy { groupRank[it.id] ?: Int.MAX_VALUE }
-                    .map { g ->
-                        val order = memberOrders[g.id] ?: return@map g
-                        val rank = order.withIndex().associate { (i, n) -> n to i }
-                        g.copy(skillNames = g.skillNames.sortedBy { rank[it] ?: Int.MAX_VALUE })
-                    }
-                s.copy(skillGroups = groups, skillOrder = ungroupedOrder)
-            }
-        }
-    }
-
-    fun renameGroup(groupId: String, name: String) {
-        val trimmed = name.trim()
-        if (trimmed.isBlank()) return
-        viewModelScope.launch(Dispatchers.IO) {
-            settingsStore.update { s ->
-                s.copy(skillGroups = SkillGroupRules.renameGroup(s.skillGroups, groupId, trimmed))
-            }
-        }
-    }
-
-    /** Flip one group's on/off switch; a disabled group's skills stop surfacing to the model. */
-    fun setGroupEnabled(groupId: String, enabled: Boolean) {
-        viewModelScope.launch(Dispatchers.IO) {
-            settingsStore.update { s ->
-                s.copy(skillGroups = SkillGroupRules.setGroupEnabled(s.skillGroups, groupId, enabled))
-            }
-        }
-    }
-
-    fun assignSkillToGroup(groupId: String, skillName: String) {
-        viewModelScope.launch(Dispatchers.IO) {
-            settingsStore.update { s ->
-                s.copy(skillGroups = SkillGroupRules.assignToGroup(s.skillGroups, groupId, skillName))
-            }
-        }
-    }
-
-    /**
-     * Replace the membership of group [groupId] with exactly [skillNames]: current members
-     * not in the new set are removed, and each newly-chosen skill is pulled out of whatever
-     * group it was in (a skill has at most one home). Used by the editor dialog's Save.
-     */
-    fun setGroupMembers(groupId: String, skillNames: Set<String>) {
-        viewModelScope.launch(Dispatchers.IO) {
-            settingsStore.update { s ->
-                val current = s.skillGroups.firstOrNull { it.id == groupId }?.skillNames.orEmpty()
-                var groups = s.skillGroups
-                current.filter { it !in skillNames }.forEach { name ->
-                    groups = SkillGroupRules.removeFromGroup(groups, name)
-                }
-                // Keep the existing drag order for members that stay; append new ones sorted
-                // so the list is deterministic.
-                val orderedPicks = current.filter { it in skillNames } +
-                    skillNames.filter { it !in current }.sorted()
-                orderedPicks.forEach { name ->
-                    groups = SkillGroupRules.assignToGroup(groups, groupId, name)
-                }
-                s.copy(skillGroups = groups)
-            }
-        }
-    }
-
-    fun removeSkillFromGroup(skillName: String) {
-        viewModelScope.launch(Dispatchers.IO) {
-            settingsStore.update { s ->
-                s.copy(skillGroups = SkillGroupRules.removeFromGroup(s.skillGroups, skillName))
-            }
-        }
-    }
-
-    /** Delete the group definition; its skills stay on disk and fall back to "ungrouped". */
-    fun deleteGroup(groupId: String) {
-        viewModelScope.launch(Dispatchers.IO) {
-            settingsStore.update { s ->
-                s.copy(skillGroups = SkillGroupRules.deleteGroup(s.skillGroups, groupId))
-            }
-        }
-    }
-
-    /** Delete the group definition AND uninstall every skill it held. */
-    fun deleteGroupWithSkills(groupId: String) {
-        viewModelScope.launch(Dispatchers.IO) {
-            val group = settingsStore.settingsFlow.value.skillGroups.firstOrNull { it.id == groupId }
-                ?: return@launch
-            group.skillNames.forEach { skillManager.deleteSkill(it) }
-            _skills.value = skillManager.listSkills()
-            settingsStore.update { s ->
-                s.copy(skillGroups = SkillGroupRules.deleteGroup(s.skillGroups, groupId))
-            }
         }
     }
 

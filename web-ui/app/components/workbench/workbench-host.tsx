@@ -96,18 +96,18 @@ function CodePreviewPanel({ panel }: { panel: WorkbenchPanel }) {
       <pre id="error"></pre>
     </div>
     <script type="module">
-      import mermaid from "https://esm.sh/mermaid@11";
-
       const source = decodeURIComponent("${encodedCode}");
       const diagram = document.getElementById("diagram");
       const errorEl = document.getElementById("error");
 
-      mermaid.initialize({
-        startOnLoad: false,
-        securityLevel: "loose",
-      });
-
       try {
+        // 动态 import 才能被 catch：静态 import 一旦断网/被墙，整段脚本不执行，
+        // 预览只剩白屏，连错误都显示不出来。
+        const mermaid = (await import("https://esm.sh/mermaid@11")).default;
+        mermaid.initialize({
+          startOnLoad: false,
+          securityLevel: "strict",
+        });
         const id = "mermaid-" + Math.random().toString(36).slice(2);
         const result = await mermaid.render(id, source.trim());
         if (diagram) {
@@ -162,7 +162,7 @@ function CodePreviewPanel({ panel }: { panel: WorkbenchPanel }) {
           ) : (
             <iframe
               title={panel.title}
-              sandbox="allow-scripts allow-same-origin"
+              sandbox="allow-scripts"
               srcDoc={iframeDoc}
               className="h-full w-full border-0"
             />

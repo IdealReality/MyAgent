@@ -173,7 +173,6 @@ class ChatVM(
 
     override fun onCleared() {
         voiceSession.stop()
-        super.onCleared()
         // 移除对话引用
         chatService.removeConversationReference(_conversationId)
     }
@@ -199,6 +198,12 @@ class ChatVM(
     fun dismissError(id: Uuid) = chatService.dismissError(id)
 
     fun clearAllErrors() = chatService.clearAllErrors()
+
+    // 回合预算耗尽提示（步数 / 时间 / 重复调用）：不是错误，不进消息历史
+    val turnNotices: StateFlow<List<me.rerere.myagent.service.ChatService.TurnNotice>> =
+        chatService.turnNotices
+
+    fun dismissTurnNotice(id: Uuid) = chatService.dismissTurnNotice(id)
 
     val messageQueue = chatService.getMessageQueueFlow(_conversationId)
 
@@ -299,6 +304,14 @@ class ChatVM(
         viewModelScope.launch {
             chatService.editMessage(_conversationId, messageId, parts)
         }
+    }
+
+    /**
+     * After an edit: throw away everything that came after the edited turn and generate it again.
+     * The caller is responsible for having asked the user first — this deletes messages.
+     */
+    fun regenerateAfterMessage(messageId: Uuid) {
+        chatService.regenerateAfterMessage(_conversationId, messageId)
     }
 
     suspend fun forkMessage(message: UIMessage): Conversation {
@@ -422,9 +435,39 @@ class ChatVM(
         chatService.clearTranslationField(_conversationId, messageId)
     }
 
-    fun updateConversation(newConversation: Conversation) {
-        chatService.updateConversationState(_conversationId) {
-            newConversation
+    /**
+     * Callers used to hand in a whole [Conversation] snapshot taken at composition time
+     * (or at picker-open time) and it replaced the live state wholesale — reverting any
+     * streaming token or tool result that landed in between, and, from the files picker,
+     * persisting that stale object to Room. Every mutation is now expressed against the
+     * current state so the atomic CAS in [ChatService.updateConversationState] does its job.
+     */
+    fun updateMessageNode(node: MessageNode) {
+        chatService.updateConversationState(_conversationId) { current ->
+            current.copy(
+                messageNodes = current.messageNodes.map { existing ->
+                    if (existing.id == node.id) node else existing
+                }
+            )
+        }
+    }
+
+    fun updateCustomSystemPrompt(prompt: String?) {
+        chatService.updateConversationState(_conversationId) { current ->
+            current.copy(customSystemPrompt = prompt)
+        }
+    }
+
+    /** 同桌/群聊参与者。空列表 = 退出群聊模式（回到单助手）。 */
+    fun updateParticipantIds(ids: List<Uuid>) {
+        chatService.updateConversationState(_conversationId) { current ->
+            current.copy(participantIds = ids)
+        }
+    }
+
+    fun updateWorkspaceCwd(cwd: String?) {
+        chatService.updateConversationState(_conversationId) { current ->
+            current.copy(workspaceCwd = cwd)
         }
     }
 

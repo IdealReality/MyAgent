@@ -4,9 +4,11 @@ import java.io.IOException
 import kotlinx.coroutines.CancellationException
 import me.rerere.ai.provider.providers.openai.ResponseStreamErrorException
 import me.rerere.ai.util.HttpException
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlin.time.Duration.Companion.seconds
 
 class GenerationHandlerTransportRetryTest {
     @Test
@@ -228,6 +230,85 @@ class GenerationHandlerTransportRetryTest {
                 retryAttempt = 5,
                 maxRetries = 5,
                 receivedMeaningfulOutput = false,
+            )
+        )
+    }
+
+    // upstream 3a6ee1224 (#2477): OpenRouter admission-control 429 自动重试
+    private fun admission(retryAfter: kotlin.time.Duration? = null) = HttpException(
+        "Retry shortly.",
+        statusCode = 429,
+        retryAfter = retryAfter,
+        limitSource = "openrouter_admission_control",
+    )
+
+    @Test
+    fun `retries the openrouter admission 429`() {
+        assertTrue(admission().isAdmissionRetryable())
+        assertTrue(
+            shouldRetryGenerationStreamFailure(
+                failure = admission(),
+                retryAttempt = 0,
+                maxRetries = 3,
+                receivedMeaningfulOutput = false,
+            )
+        )
+    }
+
+    @Test
+    fun `only retries the admission 429 when its limit source matches`() {
+        assertFalse(HttpException("slow down", statusCode = 429).isAdmissionRetryable())
+        assertFalse(HttpException("x", statusCode = 429, limitSource = "free_model").isAdmissionRetryable())
+        assertFalse(HttpException("x", statusCode = 503, limitSource = "openrouter_admission_control").isAdmissionRetryable())
+    }
+
+    @Test
+    fun `admission 429 waits 5 15 30 seconds by default and respects retry-after`() {
+        val error = admission()
+        assertEquals(5_000L, generationStreamRetryDelayMs(0, error))
+        assertEquals(15_000L, generationStreamRetryDelayMs(1, error))
+        assertEquals(30_000L, generationStreamRetryDelayMs(2, error))
+        assertEquals(30_000L, generationStreamRetryDelayMs(9, error))
+        assertEquals(7_000L, generationStreamRetryDelayMs(0, admission(7.seconds)))
+        assertEquals(60_000L, generationStreamRetryDelayMs(0, admission(120.seconds)))
+        // 普通失败仍走原来的 750ms 起步、上限 4s
+        assertEquals(750L, generationStreamRetryDelayMs(0, IOException("reset")))
+        assertEquals(4_000L, generationStreamRetryDelayMs(9, IOException("reset")))
+    }
+
+    @Test
+    fun `admission 429 is retried even when its message looks like a quota error`() {
+        val wrapped = HttpException(
+            "RESOURCE_EXHAUSTED: openrouter admission control",
+            statusCode = 429,
+            limitSource = "openrouter_admission_control",
+        )
+        assertTrue(
+            shouldRetryGenerationStreamFailure(
+                failure = wrapped,
+                retryAttempt = 1,
+                maxRetries = 3,
+                receivedMeaningfulOutput = false,
+            )
+        )
+    }
+
+    @Test
+    fun `admission 429 still honours max-retries and received output`() {
+        assertFalse(
+            shouldRetryGenerationStreamFailure(
+                failure = admission(),
+                retryAttempt = 3,
+                maxRetries = 3,
+                receivedMeaningfulOutput = false,
+            )
+        )
+        assertFalse(
+            shouldRetryGenerationStreamFailure(
+                failure = admission(),
+                retryAttempt = 0,
+                maxRetries = 3,
+                receivedMeaningfulOutput = true,
             )
         )
     }

@@ -57,6 +57,13 @@ import org.koin.core.context.startKoin
 
 private const val TAG = "MyAgentApp"
 
+/**
+ * tool_outputs retention: keep three days of spilled tool results (and at most 400 files) so a
+ * pointer a conversation still references survives a restart instead of failing every `cat`.
+ */
+private const val TOOL_OUTPUT_RETENTION_MS = 3L * 24 * 60 * 60 * 1000
+private const val TOOL_OUTPUT_MAX_FILES = 400
+
 const val CHAT_COMPLETED_NOTIFICATION_CHANNEL_ID = "chat_completed"
 const val CHAT_LIVE_UPDATE_NOTIFICATION_CHANNEL_ID = "chat_live_update"
 const val WEB_SERVER_NOTIFICATION_CHANNEL_ID = "web_server"
@@ -179,6 +186,10 @@ class MyAgentApp : Application() {
         // dir on first launch. SkillManager guards via a per-skill .seeded sentinel so this
         // is a one-time install — user edits / deletes are respected on subsequent launches.
         seedDefaultSkillsIfNeeded()
+
+        // 一次性迁移：把「从未用过记忆」的助手打开记忆（没有记忆目录 = 没有旧数据可冲突）。
+        // 跑完写 marker，之后用户手动关掉的助手不会被再次打开。
+        enableMemoryForNeverUsedAssistants()
 
         // Increment launch count
         incrementLaunchCount()
@@ -405,6 +416,45 @@ class MyAgentApp : Application() {
         }
     }
 
+    /**
+     * 一次性迁移（marker: `memory-opt-in-v1.done`）。
+     *
+     * 记忆引擎默认关闭（它会给每轮 system 加一段、autolearn 还会用记忆模型跑整理）。
+     * 但「从未用过记忆」的助手打开它不会丢任何东西——没有记忆目录就说明没有旧数据可能
+     * 与之冲突。这里只处理这一类助手，跑完落 marker：用户之后手动关掉的助手不会再被打开。
+     */
+    private fun enableMemoryForNeverUsedAssistants() {
+        val marker = File(filesDir, "memory-opt-in-v1.done")
+        if (marker.exists()) return
+        get<AppScope>().launch(Dispatchers.IO) {
+            runCatching {
+                val settingsStore = get<SettingsStore>()
+                // settingsFlow 初始是 dummy（init = true），等到真实设置（init = false）再判定。
+                val settings = settingsStore.settingsFlow.first { !it.init }
+                val engine = get<me.rerere.myagent.data.memory.AssistantMemoryEngine>()
+                val enableIds = settings.assistants.filter { assistant ->
+                    if (assistant.enableMemory) return@filter false
+                    val scopeId = engine.scopeIdOf(assistant)
+                    !engine.store(scopeId).dirFor(scopeId).exists()
+                }.map { it.id }.toSet()
+                if (enableIds.isNotEmpty()) {
+                    settingsStore.update { current ->
+                        current.copy(
+                            assistants = current.assistants.map { assistant ->
+                                if (assistant.id in enableIds) assistant.copy(enableMemory = true)
+                                else assistant
+                            }
+                        )
+                    }
+                    Log.i(TAG, "memory opt-in: enabled for ${enableIds.size} assistant(s)")
+                }
+                marker.writeText(System.currentTimeMillis().toString())
+            }.onFailure {
+                Log.e(TAG, "enableMemoryForNeverUsedAssistants failed", it)
+            }
+        }
+    }
+
     private fun incrementLaunchCount() {
         get<AppScope>().launch {
             runCatching {
@@ -502,9 +552,21 @@ class MyAgentApp : Application() {
         get<AppScope>().launch(Dispatchers.IO) {
             runCatching {
                 val dir = File(filesDir, FileFolders.TOOL_OUTPUTS)
-                if (dir.exists()) {
-                    dir.deleteRecursively()
-                }
+                if (!dir.isDirectory) return@runCatching
+                // Wiping the directory on every start broke every `tool_outputs/<file>`
+                // pointer a conversation still held: after a restart the model's `cat` of an
+                // overflowed tool result failed with "No such file" while the transcript kept
+                // insisting the file was there. Age + count retention keeps the pointer window
+                // honest instead.
+                val cutoff = System.currentTimeMillis() - TOOL_OUTPUT_RETENTION_MS
+                dir.listFiles().orEmpty()
+                    .filter { it.isFile && it.lastModified() < cutoff }
+                    .forEach { it.delete() }
+                dir.listFiles().orEmpty()
+                    .filter { it.isFile }
+                    .sortedByDescending { it.lastModified() }
+                    .drop(TOOL_OUTPUT_MAX_FILES)
+                    .forEach { it.delete() }
             }
         }
     }

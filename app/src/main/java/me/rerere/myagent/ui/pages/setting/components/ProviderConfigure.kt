@@ -43,6 +43,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -332,7 +333,7 @@ private fun EndpointProbeSection(providerId: String, baseUrl: String) {
 
     var outcomes by remember(baseUrl) { mutableStateOf<List<ProbeOutcome>>(emptyList()) }
     var probing by remember(baseUrl) { mutableStateOf(true) }
-    var refreshCount by remember(baseUrl) { mutableStateOf(0) }
+    var refreshCount by remember(baseUrl) { mutableIntStateOf(0) }
 
     LaunchedEffect(baseUrl, refreshCount) {
         // 编辑地址时每个按键都会改 baseUrl：先防抖，避免打一个字就并发探测一轮。
@@ -480,22 +481,6 @@ private fun ProviderConfigureOpenAI(
     )
 
     EndpointProbeSection(providerId = provider.id.toString(), baseUrl = provider.baseUrl)
-
-    OutlinedTextField(
-        value = if (provider.useResponseApi) provider.responsesPath else provider.chatCompletionsPath,
-        onValueChange = {
-            onEdit(
-                if (provider.useResponseApi) {
-                    provider.copy(responsesPath = it.trim())
-                } else {
-                    provider.copy(chatCompletionsPath = it.trim())
-                }
-            )
-        },
-        label = { Text(stringResource(R.string.setting_provider_page_api_path)) },
-        modifier = Modifier.fillMaxWidth(),
-        enabled = true,
-    )
 
     Row(
         modifier = Modifier.fillMaxWidth(),

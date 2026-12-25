@@ -40,7 +40,6 @@ class AgentDefinitionToolsTest {
         localTools: List<LocalToolOption>? = null,
         disabledLocalTools: Set<String>? = null,
         mcpServers: Set<String>? = null,
-        skills: Set<String>? = null,
         slug: String? = null,
         tokenBudget: Long? = null,
     ) = AgentDefinition(
@@ -53,7 +52,6 @@ class AgentDefinitionToolsTest {
         localTools = localTools,
         disabledLocalTools = disabledLocalTools,
         mcpServers = mcpServers,
-        skills = skills,
         slug = slug,
         tokenBudget = tokenBudget,
     )
@@ -77,7 +75,7 @@ class AgentDefinitionToolsTest {
         val json = encodeDefinition(definition())
         listOf("model_id", "slug", "token_budget", "system_prompt", "local_tools", "disabled_local_tools")
             .forEach { key -> assertFalse("$key must be omitted when unset", json.containsKey(key)) }
-        listOf("mcp_servers", "skills").forEach { key ->
+        listOf("mcp_servers").forEach { key ->
             assertFalse("$key must be omitted when unset", json.containsKey(key))
         }
     }
@@ -94,7 +92,6 @@ class AgentDefinitionToolsTest {
                 localTools = listOf(LocalToolOption.TimeInfo),
                 disabledLocalTools = setOf("read_sensor"),
                 mcpServers = setOf("22222222-2222-2222-2222-222222222222"),
-                skills = setOf("skill-x"),
             ),
         )
         assertEquals("digs things up", json["description"]?.jsonPrimitive?.content)
@@ -103,7 +100,6 @@ class AgentDefinitionToolsTest {
         assertEquals("research", json["slug"]?.jsonPrimitive?.content)
         assertEquals(200_000L, json["token_budget"]?.jsonPrimitive?.content?.toLong())
         assertEquals("read_sensor", json["disabled_local_tools"]?.jsonArray?.single()?.jsonPrimitive?.content)
-        assertEquals("skill-x", json["skills"]?.jsonArray?.single()?.jsonPrimitive?.content)
         assertEquals("22222222-2222-2222-2222-222222222222", json["mcp_servers"]?.jsonArray?.single()?.jsonPrimitive?.content)
     }
 
@@ -129,16 +125,11 @@ class AgentDefinitionToolsTest {
         val json = encodeDefinition(
             definition(
                 disabledLocalTools = setOf("zebra", "alpha"),
-                skills = setOf("s-b", "s-a"),
             ),
         )
         assertEquals(
             listOf("alpha", "zebra"),
             json["disabled_local_tools"]?.jsonArray?.map { it.jsonPrimitive.content },
-        )
-        assertEquals(
-            listOf("s-a", "s-b"),
-            json["skills"]?.jsonArray?.map { it.jsonPrimitive.content },
         )
     }
 

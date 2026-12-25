@@ -48,6 +48,8 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -73,6 +75,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -92,6 +95,7 @@ import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Add01
 import me.rerere.hugeicons.stroke.Cancel01
 import me.rerere.hugeicons.stroke.MoreVertical
+import me.rerere.myagent.R
 import me.rerere.myagent.data.db.entity.SshHostEntity
 import me.rerere.myagent.data.repository.SshHostRepository
 import me.rerere.myagent.data.ssh.TerminalChannelMode
@@ -197,14 +201,14 @@ fun SshTerminalPage(hostName: String?) {
                                     onDismissRequest = { menuOpen = false },
                                 ) {
                                     DropdownMenuItem(
-                                        text = { Text("通道设置") },
+                                        text = { Text(stringResource(R.string.ssh_terminal_channel_settings)) },
                                         onClick = {
                                             menuOpen = false
                                             editingId = session.id
                                         },
                                     )
                                     DropdownMenuItem(
-                                        text = { Text("清空输出") },
+                                        text = { Text(stringResource(R.string.ssh_terminal_clear_output)) },
                                         onClick = {
                                             menuOpen = false
                                             manager.clear(session)
@@ -294,17 +298,17 @@ private fun ChannelSettingsSheet(
                 .padding(horizontal = 16.dp)
                 .imePadding(),
         ) {
-            Text("通道设置", style = MaterialTheme.typography.titleMedium)
+            Text(stringResource(R.string.ssh_terminal_channel_settings), style = MaterialTheme.typography.titleMedium)
             Spacer(Modifier.height(12.dp))
             OutlinedTextField(
                 value = name,
                 onValueChange = { name = it },
-                label = { Text("名称") },
+                label = { Text(stringResource(R.string.ssh_terminal_name)) },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
             Spacer(Modifier.height(16.dp))
-            Text("通道模式", style = MaterialTheme.typography.labelLarge)
+            Text(stringResource(R.string.ssh_terminal_channel_mode), style = MaterialTheme.typography.labelLarge)
             Spacer(Modifier.height(8.dp))
             // 选择栏：普通 / 持久。两个选项的差别只有「进程活在哪」，所以文案只说这件事。
             SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
@@ -312,12 +316,12 @@ private fun ChannelSettingsSheet(
                     selected = mode == TerminalChannelMode.Direct,
                     onClick = { mode = TerminalChannelMode.Direct },
                     shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
-                ) { Text("普通") }
+                ) { Text(stringResource(R.string.ssh_terminal_channel_mode_direct)) }
                 SegmentedButton(
                     selected = mode == TerminalChannelMode.Persistent,
                     onClick = { mode = TerminalChannelMode.Persistent },
                     shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
-                ) { Text("持久") }
+                ) { Text(stringResource(R.string.ssh_terminal_channel_mode_persistent)) }
             }
             Spacer(Modifier.height(8.dp))
             Text(
@@ -337,15 +341,16 @@ private fun ChannelSettingsSheet(
                 OutlinedTextField(
                     value = command,
                     onValueChange = { command = it },
-                    label = { Text("连接后自动执行") },
+                    label = { Text(stringResource(R.string.ssh_terminal_start_command)) },
                     placeholder = { Text("tmux new -A -s omp") },
                     maxLines = 3,
                     modifier = Modifier.fillMaxWidth(),
                 )
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    text = "可选：连接建立后自动敲进新 shell 的一行。填 tmux new -A -s omp 之类可以自己把" +
-                        "进程挪进远端 tmux；留空则是普通登录 shell。改了在下次连接时生效。",
+                    text = "可选：连接建立后自动敲进新 shell 的一行。" +
+                        "填 tmux new -A -s omp 之类可以自己把进程挪进远端 tmux；" +
+                        "留空则是普通登录 shell。改了在下次连接时生效。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -363,13 +368,13 @@ private fun ChannelSettingsSheet(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.End,
             ) {
-                TextButton(onClick = onDismiss) { Text("取消") }
+                TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) }
                 Button(onClick = {
                     onRename(name)
                     onStartCommand(command)
                     onMode(mode)
                     onDismiss()
-                }) { Text("保存") }
+                }) { Text(stringResource(R.string.ssh_terminal_save)) }
             }
             Spacer(Modifier.height(24.dp))
         }
@@ -383,7 +388,7 @@ private fun ChannelSettingsSheet(
  */
 @Composable
 private fun rememberRetryClock(retryAtMs: Long?): Long {
-    var now by remember { mutableStateOf(System.currentTimeMillis()) }
+    var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(retryAtMs) {
         now = System.currentTimeMillis()
         if (retryAtMs == null) return@LaunchedEffect
@@ -560,7 +565,7 @@ private fun EmptyTerminalState(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             Spacer(Modifier.height(16.dp))
-            Button(onClick = onCreate, enabled = hasHosts) { Text("新建终端") }
+            Button(onClick = onCreate, enabled = hasHosts) { Text(stringResource(R.string.ssh_terminal_new)) }
         }
     }
 }
@@ -578,7 +583,7 @@ private fun HostPickerSheet(
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp),
         ) {
-            Text("新建终端", style = MaterialTheme.typography.titleMedium)
+            Text(stringResource(R.string.ssh_terminal_new), style = MaterialTheme.typography.titleMedium)
             Spacer(Modifier.height(8.dp))
             if (hosts.isEmpty()) {
                 Text(
@@ -755,7 +760,7 @@ private fun TerminalPane(
     // character was forwarded again. Diffing against the shadow needs no per-key reset.
     var imeValue by remember { mutableStateOf(TextFieldValue("")) }
     var imeShadow by remember { mutableStateOf("") }
-    var imeOpenTick by remember { mutableStateOf(0) }
+    var imeOpenTick by remember { mutableIntStateOf(0) }
 
     val itemCount = session.lines.size + if (session.screen.isNotEmpty()) 1 else 0
 

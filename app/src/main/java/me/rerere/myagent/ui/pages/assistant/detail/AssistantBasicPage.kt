@@ -4,6 +4,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
@@ -17,6 +18,7 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.LargeFlexibleTopAppBar
@@ -28,6 +30,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -61,6 +64,7 @@ import me.rerere.myagent.ui.theme.CustomColors
 import me.rerere.myagent.utils.toFixed
 import org.koin.androidx.compose.koinViewModel
 import org.koin.core.parameter.parametersOf
+import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
 import kotlin.uuid.Uuid
 import me.rerere.myagent.data.model.Tag as DataTag
@@ -158,16 +162,13 @@ internal fun AssistantBasicContent(
                 modifier = Modifier.padding(8.dp),
 
                 ) {
-                OutlinedTextField(
-                    value = assistant.name,
-                    onValueChange = {
-                        onUpdate(
-                            assistant.copy(
-                                name = it
-                            )
-                        )
+                // transform 在 SettingsStore 的锁内读最新快照，连续按键不会用同一份旧
+                // assistant 互相覆盖（名称与同一页其他设置并发写时尤其明显）。
+                PersistedTextField(
+                    storedValue = assistant.name,
+                    onInput = { input ->
+                        vm.updateAssistant { current -> current.copy(name = input) }
                     },
-                    modifier = Modifier.fillMaxWidth()
                 )
             }
 
@@ -517,27 +518,23 @@ internal fun AssistantBasicContent(
                     Text(stringResource(R.string.assistant_page_max_tokens_desc))
                 }
             ) {
-                OutlinedTextField(
-                    value = assistant.maxTokens?.toString() ?: "",
-                    onValueChange = { text ->
+                PersistedTextField(
+                    storedValue = assistant.maxTokens?.toString() ?: "",
+                    onInput = { text ->
                         val tokens = if (text.isBlank()) {
                             null
                         } else {
                             text.toIntOrNull()?.takeIf { it > 0 }
                         }
-                        onUpdate(
-                            assistant.copy(
-                                maxTokens = tokens
-                            )
-                        )
+                        vm.updateAssistant { current -> current.copy(maxTokens = tokens) }
                     },
-                    modifier = Modifier.fillMaxWidth(),
                     placeholder = {
                         Text(stringResource(R.string.assistant_page_max_tokens_no_limit))
                     },
                     supportingText = {
-                        if (assistant.maxTokens != null) {
-                            Text(stringResource(R.string.assistant_page_max_tokens_limit, assistant.maxTokens))
+                        val maxTokens = assistant.maxTokens
+                        if (maxTokens != null) {
+                            Text(stringResource(R.string.assistant_page_max_tokens_limit, maxTokens))
                         } else {
                             Text(stringResource(R.string.assistant_page_max_tokens_no_token_limit))
                         }
@@ -554,30 +551,26 @@ internal fun AssistantBasicContent(
                     Text(stringResource(R.string.assistant_page_tool_result_budget_desc))
                 }
             ) {
-                OutlinedTextField(
-                    value = assistant.toolResultMaxTokens?.toString() ?: "",
-                    onValueChange = { text ->
+                PersistedTextField(
+                    storedValue = assistant.toolResultMaxTokens?.toString() ?: "",
+                    onInput = { text ->
                         val tokens = if (text.isBlank()) {
                             null
                         } else {
                             text.toIntOrNull()?.takeIf { it > 0 }
                         }
-                        onUpdate(
-                            assistant.copy(
-                                toolResultMaxTokens = tokens
-                            )
-                        )
+                        vm.updateAssistant { current -> current.copy(toolResultMaxTokens = tokens) }
                     },
-                    modifier = Modifier.fillMaxWidth(),
                     placeholder = {
                         Text(stringResource(R.string.assistant_page_tool_result_budget_placeholder))
                     },
                     supportingText = {
-                        if (assistant.toolResultMaxTokens != null) {
+                        val toolResultMaxTokens = assistant.toolResultMaxTokens
+                        if (toolResultMaxTokens != null) {
                             Text(
                                 stringResource(
                                     R.string.assistant_page_tool_result_budget_active,
-                                    assistant.toolResultMaxTokens,
+                                    toolResultMaxTokens,
                                 )
                             )
                         } else {
@@ -771,22 +764,21 @@ internal fun AssistantBasicContent(
                 description = {
                     Text(stringResource(R.string.assistant_page_tool_surface_mode_desc))
                 },
-                tail = {
-                    Switch(
-                        checked = assistant.toolSurfaceMode == ToolSurfaceMode.PROGRESSIVE_CATALOG,
-                        onCheckedChange = {
-                            onUpdate(
-                                assistant.copy(
-                                    toolSurfaceMode = if (it) {
-                                        ToolSurfaceMode.PROGRESSIVE_CATALOG
-                                    } else {
-                                        ToolSurfaceMode.DIRECT
-                                    }
-                                )
+                content = {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(
+                            ToolSurfaceMode.AUTO to R.string.assistant_page_tool_surface_auto,
+                            ToolSurfaceMode.DIRECT to R.string.assistant_page_tool_surface_direct,
+                            ToolSurfaceMode.PROGRESSIVE_CATALOG to R.string.assistant_page_tool_surface_catalog,
+                        ).forEach { (mode, labelRes) ->
+                            FilterChip(
+                                selected = assistant.toolSurfaceMode == mode,
+                                onClick = { onUpdate(assistant.copy(toolSurfaceMode = mode)) },
+                                label = { Text(stringResource(labelRes)) },
                             )
                         }
-                    )
-                }
+                    }
+                },
             )
             HorizontalDivider()
             FormItem(
@@ -940,21 +932,16 @@ internal fun AssistantBasicContent(
                     Text(stringResource(R.string.assistant_page_orchestration_budget_desc))
                 }
             ) {
-                OutlinedTextField(
-                    value = assistant.orchestrationTokenBudget?.toString() ?: "",
-                    onValueChange = { text ->
+                PersistedTextField(
+                    storedValue = assistant.orchestrationTokenBudget?.toString() ?: "",
+                    onInput = { text ->
                         val tokens = if (text.isBlank()) {
                             null
                         } else {
                             text.toLongOrNull()?.takeIf { it > 0 }
                         }
-                        onUpdate(
-                            assistant.copy(
-                                orchestrationTokenBudget = tokens
-                            )
-                        )
+                        vm.updateAssistant { current -> current.copy(orchestrationTokenBudget = tokens) }
                     },
-                    modifier = Modifier.fillMaxWidth(),
                     placeholder = {
                         Text(stringResource(R.string.assistant_page_orchestration_budget_no_limit))
                     },
@@ -1112,4 +1099,49 @@ internal fun AssistantBasicContent(
             }
         }
     }
+}
+
+/**
+ * 设置页里「边输入边落盘」的单行输入框。
+ *
+ * 值每敲一个字都会写 settings，再从 settingsFlow 异步回传。直接把流里的值当
+ * [OutlinedTextField] 的 value 用，回传慢于输入时旧文本会盖回输入框，光标被重置到
+ * 输入前的位置。这里用本地状态驱动输入，失焦后再与落盘值对齐——外部改动（AI 工具
+ * 改名、导入角色卡）在失焦后仍会同步进来。
+ *
+ * 提交走调用方的 [onInput]，它应当用 `vm.updateAssistant { }` 这类锁内 transform，
+ * 避免连续按键各自拿着同一份旧 assistant 快照互相覆盖。
+ */
+@Composable
+private fun PersistedTextField(
+    storedValue: String,
+    onInput: (String) -> Unit,
+    modifier: Modifier = Modifier,
+    placeholder: @Composable () -> Unit = {},
+    supportingText: (@Composable () -> Unit)? = null,
+) {
+    var input by remember { mutableStateOf(storedValue) }
+    var focused by remember { mutableStateOf(false) }
+    LaunchedEffect(storedValue, focused) {
+        if (focused) return@LaunchedEffect
+        // 失焦瞬间可能还有最后一次写入在路上，落盘值会短暂落后于刚输入的内容。等一拍
+        // 再对齐，避免文字先被旧值盖回去、再跳回来。
+        delay(120)
+        if (storedValue != input) {
+            input = storedValue
+        }
+    }
+    OutlinedTextField(
+        value = input,
+        onValueChange = { text ->
+            input = text
+            onInput(text)
+        },
+        modifier = modifier
+            .fillMaxWidth()
+            .onFocusChanged { focused = it.isFocused },
+        placeholder = placeholder,
+        supportingText = supportingText,
+        singleLine = true,
+    )
 }

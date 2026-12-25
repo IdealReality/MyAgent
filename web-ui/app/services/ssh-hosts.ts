@@ -1,4 +1,4 @@
-import { ApiError } from "~/services/api";
+import { ApiError, getWebSocketAccessToken } from "~/services/api";
 
 /**
  * Client for `/api/ssh/hosts/ws` — the SSH host management socket.
@@ -146,28 +146,9 @@ export const DEFAULT_SSH_SOCKET_TIMING: SshSocketTiming = {
 
 function webSocketUrl(): string {
   const scheme = window.location.protocol === "https:" ? "wss:" : "ws:";
-  const auth = readAccessToken();
+  const auth = getWebSocketAccessToken();
   const query = auth ? `?access_token=${encodeURIComponent(auth)}` : "";
   return `${scheme}//${window.location.host}/api/ssh/hosts/ws${query}`;
-}
-
-/**
- * The token lives in the same localStorage entry the REST client writes, and that entry is
- * private to it. Re-reading it here rather than exporting a getter keeps the auth storage in
- * one module; the shape is the contract (`{ token, expiresAt }`).
- */
-function readAccessToken(): string | null {
-  try {
-    const raw = window.localStorage.getItem("rikkahub:web-auth");
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as { token?: unknown; expiresAt?: unknown };
-    if (typeof parsed.token !== "string" || typeof parsed.expiresAt !== "number") return null;
-    // Treat a token expiring within 10s as gone, matching the REST client's skew.
-    if (Date.now() >= parsed.expiresAt - 10_000) return null;
-    return parsed.token;
-  } catch {
-    return null;
-  }
 }
 
 export type SshSocketStatus = "connecting" | "open" | "closed";

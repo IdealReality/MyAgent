@@ -10,11 +10,14 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.merge
 import me.rerere.myagent.data.datastore.SettingsStore
 import me.rerere.myagent.data.repository.ConversationRepository
+import me.rerere.myagent.utils.JsonInstant
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.builtins.ListSerializer
 import me.rerere.myagent.data.repository.FolderRepository
 import me.rerere.myagent.service.ChatService
-import me.rerere.myagent.utils.JsonInstant
 import me.rerere.myagent.web.dto.ConversationListInvalidateEvent
 import me.rerere.myagent.web.dto.FolderListEvent
+import me.rerere.myagent.web.publicSettings
 import me.rerere.myagent.web.dto.toDto
 import kotlin.time.Duration.Companion.seconds
 
@@ -43,7 +46,7 @@ fun Route.eventsRoutes(
 
         // Full settings snapshot; StateFlow emits the current value immediately on connect.
         val settingsEvents = settingsStore.settingsFlow.map { settings ->
-            EventPayload(event = "settings", json = JsonInstant.encodeToString(settings))
+            EventPayload(event = "settings", json = publicSettings(settings))
         }
 
         // Conversation list invalidation, scoped to the currently selected assistant.

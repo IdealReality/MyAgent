@@ -492,7 +492,14 @@ class SettingLocalLlmViewModel(
     }
 
     private suspend fun collectDownloadProgress(url: String, fileName: String, target: java.io.File) {
-        collectInstallProgress(fileName, ModelInstall.download(httpClient, url, target))
+        // hf-mirror.com is a third-party host: whether to fall back to it is the user's network
+        // choice (Settings -> Network), not a constant. Read at download start so a toggle takes
+        // effect on the next attempt without restarting the page.
+        val mirrorEnabled = settingsStore.settingsFlow.value.networkSetting.huggingFaceMirror
+        collectInstallProgress(
+            fileName,
+            ModelInstall.download(httpClient, url, target, mirrorEnabled = mirrorEnabled),
+        )
     }
 
     /**
@@ -528,6 +535,15 @@ class SettingLocalLlmViewModel(
                     updateMyProvider(::enableAfterFirstDownload)
                     refreshFromDisk()
                 }
+                is ModelInstall.Progress.Retrying -> {
+
+                    // 换 host 重试时不改进度，只让日志留下痕迹
+
+                    android.util.Log.w("SettingLocalLlm", "retry ${p.attempt}/${p.maxAttempts} on ${p.host}: ${p.reason}")
+
+                }
+
+
                 is ModelInstall.Progress.Failed -> {
                     _downloadProgress.value = null
                     _errorMessage.value = p.cause.message.orEmpty()

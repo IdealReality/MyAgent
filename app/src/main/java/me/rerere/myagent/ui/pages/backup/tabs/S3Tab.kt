@@ -190,6 +190,18 @@ fun S3Tab(
                     },
                 )
                 item(
+                    headlineContent = { Text(stringResource(R.string.backup_page_path)) },
+                    supportingContent = {
+                        OutlinedTextField(
+                            modifier = Modifier.fillMaxWidth(),
+                            value = s3Config.path,
+                            onValueChange = { updateS3Config(s3Config.copy(path = it.trim())) },
+                            placeholder = { Text("myagent_backups") },
+                            singleLine = true
+                        )
+                    },
+                )
+                item(
                     headlineContent = { Text(stringResource(R.string.backup_page_s3_region)) },
                     supportingContent = {
                         OutlinedTextField(

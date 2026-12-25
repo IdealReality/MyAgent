@@ -11,6 +11,7 @@ import me.rerere.hugeicons.stroke.Search01
 import me.rerere.hugeicons.stroke.Cancel01
 import me.rerere.myagent.data.usage.TurnFooter
 import androidx.compose.animation.AnimatedContent
+import androidx.activity.compose.LocalActivity
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.AnimatedVisibilityScope
 import androidx.compose.animation.fadeIn
@@ -57,6 +58,7 @@ import androidx.compose.material3.surfaceColorAtElevation
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -87,25 +89,36 @@ import androidx.compose.ui.zIndex
 import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.hazeSource
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import me.rerere.ai.ui.UIMessage
+import me.rerere.ai.ui.UIMessagePart
 import me.rerere.myagent.R
 import me.rerere.myagent.data.datastore.Settings
 import me.rerere.myagent.data.ai.AssistantResolver
+import me.rerere.myagent.data.model.AssistantAffectScope
 import me.rerere.myagent.data.model.AssistantBackgroundMode
 import me.rerere.myagent.data.model.Conversation
 import me.rerere.myagent.data.model.MessageNode
+import me.rerere.myagent.data.model.replaceRegexes
 import me.rerere.myagent.plugin.PluginRegistry
 import me.rerere.myagent.plugin.PluginSlot
 import me.rerere.myagent.plugin.PluginSlotWhere
 import me.rerere.myagent.service.ChatError
+import me.rerere.myagent.service.GroupChatCoordinator
 import me.rerere.myagent.ui.components.message.ChatMessage
+import me.rerere.myagent.ui.components.richtext.MarkdownParseCache
+import me.rerere.myagent.ui.components.richtext.prewarmMarkdownHtml
 import me.rerere.myagent.ui.components.plugin.PluginSlots
 import me.rerere.myagent.ui.components.ui.bounceOverscroll
 import me.rerere.myagent.ui.components.ui.ErrorCardsDisplay
+import me.rerere.myagent.ui.components.ui.TurnNoticesDisplay
 import me.rerere.myagent.ui.components.ui.ListSelectableItem
 import me.rerere.myagent.ui.components.ui.ChatLoadingIndicator
 import me.rerere.myagent.ui.components.ui.Tooltip
@@ -120,6 +133,15 @@ private const val TAG = "ChatList"
 private const val LoadingIndicatorKey = "LoadingIndicator"
 private const val ScrollBottomKey = "ScrollBottomKey"
 
+/** 预热窗口：视口上下各这么多条参与后台解析。 */
+private const val MARKDOWN_PREWARM_RADIUS = 8
+
+/** 滚动停下多久后才预热：拖拽中不抢 CPU。 */
+private const val MARKDOWN_PREWARM_DEBOUNCE_MS = 220L
+
+/** 预热专用单线程，避免和主线程/后台解析互相抢核。 */
+private val prewarmDispatcher = Dispatchers.Default.limitedParallelism(1)
+
 @Composable
 fun ChatList(
     innerPadding: PaddingValues,
@@ -133,6 +155,8 @@ fun ChatList(
     errors: List<ChatError> = emptyList(),
     onDismissError: (Uuid) -> Unit = {},
     onClearAllErrors: () -> Unit = {},
+    turnNotices: List<me.rerere.myagent.service.ChatService.TurnNotice> = emptyList(),
+    onDismissTurnNotice: (Uuid) -> Unit = {},
     onRegenerate: (UIMessage) -> Unit = {},
     onEdit: (UIMessage) -> Unit = {},
     onForkMessage: (UIMessage) -> Unit = {},
@@ -180,6 +204,8 @@ fun ChatList(
                 errors = errors,
                 onDismissError = onDismissError,
                 onClearAllErrors = onClearAllErrors,
+                turnNotices = turnNotices,
+                onDismissTurnNotice = onDismissTurnNotice,
                 onRegenerate = onRegenerate,
                 onEdit = onEdit,
                 onForkMessage = onForkMessage,
@@ -214,6 +240,8 @@ private fun ChatListNormal(
     errors: List<ChatError>,
     onDismissError: (Uuid) -> Unit,
     onClearAllErrors: () -> Unit,
+    turnNotices: List<me.rerere.myagent.service.ChatService.TurnNotice>,
+    onDismissTurnNotice: (Uuid) -> Unit,
     onRegenerate: (UIMessage) -> Unit,
     onEdit: (UIMessage) -> Unit,
     onForkMessage: (UIMessage) -> Unit,
@@ -237,7 +265,7 @@ private fun ChatListNormal(
     var isRecentScroll by remember { mutableStateOf(false) }
     val conversationUpdated by rememberUpdatedState(conversation)
     val density = LocalDensity.current
-    val activity = LocalContext.current as? me.rerere.myagent.RouteActivity
+    val activity = LocalActivity.current as? me.rerere.myagent.RouteActivity
 
     DisposableEffect(Unit) {
         val listener: (Boolean) -> Boolean = { isVolumeUp ->
@@ -278,6 +306,11 @@ private fun ChatListNormal(
     val assistant = remember(settings.assistants, conversation.assistantId) {
         AssistantResolver.byId(settings, conversation.assistantId)
     }
+    // 同桌：每条消息按 authorAssistantId 取作者，老消息（无作者）仍用会话助手。
+    val participants = remember(conversation.participantIds, settings.assistants) {
+        GroupChatCoordinator.participants(conversation, settings.assistants)
+    }
+    val assistantById = remember(participants) { participants.associateBy { it.id } }
     val modelById = remember(settings.providers) {
         settings.providers
             .flatMap { it.models }
@@ -287,6 +320,49 @@ private fun ChatListNormal(
         conversation.messageNodes.groupAutomaticCompactionMessages()
     }
     val lastMessageNodeId = conversation.messageNodes.lastOrNull()?.id
+
+    // Markdown 预热：把视口上下若干条消息的解析先算进 MarkdownParseCache，拖拽经过时直接命中。
+    // 只在滚动停下一小会儿之后做（collectLatest + delay），不跟拖拽抢 CPU；预热线程固定一条，
+    // 避免长历史连续预热时把主线程的帧预算挤掉。
+    val prewarmGroups by rememberUpdatedState(displayGroups)
+    val prewarmAssistantById by rememberUpdatedState(assistantById)
+    val prewarmFallbackAssistant by rememberUpdatedState(assistant)
+    LaunchedEffect(conversation.id, state) {
+        snapshotFlow {
+            val info = state.layoutInfo
+            val first = info.visibleItemsInfo.firstOrNull()?.index
+            val last = info.visibleItemsInfo.lastOrNull()?.index
+            if (first == null || last == null) null else first to last
+        }
+            .distinctUntilChanged()
+            .collectLatest { range ->
+                if (range == null) return@collectLatest
+                delay(MARKDOWN_PREWARM_DEBOUNCE_MS)
+                val groups = prewarmGroups
+                val from = (range.first - MARKDOWN_PREWARM_RADIUS).coerceAtLeast(0)
+                val to = (range.second + MARKDOWN_PREWARM_RADIUS).coerceAtMost(groups.lastIndex)
+                if (to < from) return@collectLatest
+                val nearby = (from..to).mapNotNull { index -> groups.getOrNull(index) }
+                withContext(prewarmDispatcher) {
+                    nearby.forEach { group ->
+                        val author = group.terminalNode.currentMessage.authorAssistantId
+                            ?.let(prewarmAssistantById::get)
+                            ?: prewarmFallbackAssistant
+                        group.displayMessage.parts.forEach { part ->
+                            if (part is UIMessagePart.Text && part.text.isNotEmpty()) {
+                                val text = part.text.replaceRegexes(
+                                    assistant = author,
+                                    scope = AssistantAffectScope.ASSISTANT,
+                                    visual = true,
+                                )
+                                MarkdownParseCache.prewarm(text)
+                                prewarmMarkdownHtml(text)
+                            }
+                        }
+                    }
+                }
+            }
+    }
 
     // 消息内插件槽位：默认只挂在最新一条消息下（否则长对话会同时存在几十个 WebView），
     // manifest 的 all_messages=true 才逐条挂。改插件文件后下一轮自动变成新界面。
@@ -345,10 +421,15 @@ private fun ChatListNormal(
             }
         }
 
+        // 滚动信号（拖拽 / 惯性滑行）：内嵌 WebView 之类的重量级内容据此推迟挂载。见 ChatScrollActivity.kt。
+        val scrollingState = remember(state) {
+            derivedStateOf { state.isScrollInProgress }
+        }
         ChatFontProvider(displaySetting = settings.displaySetting) {
             val bounceEnabled = settings.displaySetting.enableBounceOverscroll
             val defaultOverscrollFactory = LocalOverscrollFactory.current
             CompositionLocalProvider(
+                LocalChatListScrolling provides scrollingState,
                 LocalOverscrollFactory provides if (bounceEnabled) null else defaultOverscrollFactory,
             ) {
                 LazyColumn(
@@ -390,7 +471,9 @@ private fun ChatListNormal(
                             turnFooter = turnFooters[group.displayMessage.id.toString()],
                             hazeState = hazeState,
                             model = node.currentMessage.modelId?.let(modelById::get),
-                            assistant = assistant,
+                            assistant = node.currentMessage.authorAssistantId
+                                ?.let(assistantById::get)
+                                ?: assistant,
                             loading = loading && node.id == lastMessageNodeId,
                             // Un-narrowed: whether ANY generation is running in this
                             // conversation, not just one targeting this message - the
@@ -508,15 +591,24 @@ private fun ChatListNormal(
                 .fillMaxSize()
                 .padding(innerPadding),
         ) {
-            // 错误消息卡片
-            ErrorCardsDisplay(
-                errors = errors,
-                onDismissError = onDismissError,
-                onClearAllErrors = onClearAllErrors,
+            // 回合结束提示（步数 / 时间 / 重复调用）与错误卡片共用底部这一条，
+            // 提示在上、错误在下：两者不会同时出现（notice 只在成功收尾时发布），
+            // 但共用 Column 能保证任何情况下都贴着底部、不重叠。
+            Column(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
-                    .zIndex(5f)
-            )
+                    .zIndex(5f),
+            ) {
+                TurnNoticesDisplay(
+                    notices = turnNotices,
+                    onDismiss = onDismissTurnNotice,
+                )
+                ErrorCardsDisplay(
+                    errors = errors,
+                    onDismissError = onDismissError,
+                    onClearAllErrors = onClearAllErrors,
+                )
+            }
 
             // 完成选择
             AnimatedVisibility(
@@ -536,7 +628,7 @@ private fun ChatListNormal(
                 ) {
                     Tooltip(
                         tooltip = {
-                            Text("Clear selection")
+                            Text(stringResource(R.string.chat_list_clear_selection))
                         }
                     ) {
                         IconButton(
@@ -545,12 +637,15 @@ private fun ChatListNormal(
                                 selectedItems.clear()
                             }
                         ) {
-                            Icon(HugeIcons.Cancel01, null)
+                            Icon(
+                                HugeIcons.Cancel01,
+                                stringResource(R.string.chat_list_clear_selection),
+                            )
                         }
                     }
                     Tooltip(
                         tooltip = {
-                            Text("Select all")
+                            Text(stringResource(R.string.chat_list_select_all))
                         }
                     ) {
                         IconButton(
@@ -562,12 +657,15 @@ private fun ChatListNormal(
                                 }
                             }
                         ) {
-                            Icon(HugeIcons.CursorPointer01, null)
+                            Icon(
+                                HugeIcons.CursorPointer01,
+                                stringResource(R.string.chat_list_select_all),
+                            )
                         }
                     }
                     Tooltip(
                         tooltip = {
-                            Text("Confirm")
+                            Text(stringResource(R.string.confirm))
                         }
                     ) {
                         FilledIconButton(
@@ -579,7 +677,7 @@ private fun ChatListNormal(
                                 }
                             }
                         ) {
-                            Icon(HugeIcons.Tick01, null)
+                            Icon(HugeIcons.Tick01, stringResource(R.string.confirm))
                         }
                     }
                 }

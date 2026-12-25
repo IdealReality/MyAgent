@@ -167,7 +167,6 @@ fun SettingSubAgentsPage(
                     localTools = stored.localTools,
                     disabledLocalTools = stored.disabledLocalTools,
                     mcpServers = stored.mcpServers,
-                    skills = stored.skills,
                     slug = stored.slug,
                     tokenBudget = stored.tokenBudget,
                     id = stored.id,
@@ -506,9 +505,6 @@ private fun AgentDefinitionCard(
         },
         if (summary.ownsMcpServers) {
             stringResource(R.string.setting_sub_agents_page_badge_mcp, summary.mcpServerCount)
-        } else null,
-        if (summary.ownsSkills) {
-            stringResource(R.string.setting_sub_agents_page_badge_skills, summary.skillCount)
         } else null,
         summary.namespace?.let {
             stringResource(R.string.setting_sub_agents_page_badge_namespace, it)
@@ -856,6 +852,7 @@ internal fun localToolTitleRes(option: LocalToolOption): Int = when (option) {
         LocalToolOption.KeyboardControl -> R.string.assistant_page_local_tools_keyboard_title
         LocalToolOption.VirtualDisplay -> R.string.assistant_page_local_tools_virtual_display_title
         LocalToolOption.AssistantConfig -> R.string.assistant_page_local_tools_assistant_config_title
+        LocalToolOption.VectorIndex -> R.string.assistant_page_local_tools_vector_index_title
 }
 
 /**
@@ -896,16 +893,6 @@ private fun AgentDefinitionEditSheet(
     val scope = rememberCoroutineScope()
     val nameDuplicate = draft.nameClash(existingDefinitions)
     val namespaceProblem = draft.namespaceProblem(existingDefinitions)
-
-    // Skills are read from disk once when the sheet opens. The list is small and only rendered
-    // when the user asks for a custom skill set, so a one-shot load beats a flow here.
-    val skillManager = koinInject<SkillManager>()
-    var skills by remember { mutableStateOf<List<SkillMetadata>>(emptyList()) }
-    LaunchedEffect(Unit) {
-        skills = withContext(Dispatchers.IO) {
-            runCatching { skillManager.listSkills() }.getOrDefault(emptyList())
-        }
-    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -1062,7 +1049,7 @@ private fun AgentDefinitionEditSheet(
                                 LocalToolGroups.all.map { group ->
                                     LocalToolInventory(
                                         group = group,
-                                        tools = localToolFactory.getTools(listOf(group)),
+                                        tools = localToolFactory.getTools(listOf(group), inventory = true),
                                     )
                                 },
                             )
@@ -1145,10 +1132,17 @@ private fun AgentDefinitionEditSheet(
                         },
                     ) {
                         LocalToolGroups.all.forEach { option ->
+                            val alwaysOn = option in LocalToolGroups.defaultOn
                             PickerRow(
                                 label = stringResource(localToolTitleRes(option)),
-                                checked = draft.localTools.orEmpty().contains(option),
-                                onCheckedChange = { onEdit(draft.toggleLocalTool(option, it)) },
+                                description = if (alwaysOn) {
+                                    stringResource(R.string.assistant_page_local_tools_vector_index_always_on)
+                                } else {
+                                    null
+                                },
+                                checked = alwaysOn || draft.localTools.orEmpty().contains(option),
+                                // 默认组跟随全局开关，不在这里写 localTools（写了也不会被尊重）。
+                                onCheckedChange = { if (!alwaysOn) onEdit(draft.toggleLocalTool(option, it)) },
                             )
                         }
                     }
@@ -1229,37 +1223,6 @@ private fun AgentDefinitionEditSheet(
                                     label = server.commonOptions.name,
                                     checked = draft.mcpServers.orEmpty().contains(id),
                                     onCheckedChange = { onEdit(draft.toggleMcpServer(id, it)) },
-                                )
-                            }
-                        }
-                    }
-
-                    // ---- skills --------------------------------------------------------------
-                    SurfaceGroup(
-                        title = stringResource(R.string.setting_sub_agents_page_surface_skills),
-                        subtitle = stringResource(R.string.setting_sub_agents_page_surface_inherit),
-                        own = draft.ownsSkills,
-                        ownSummary = stringResource(
-                            R.string.setting_sub_agents_page_surface_own_count,
-                            draft.skills?.size ?: 0,
-                        ),
-                        onOwnChange = { own ->
-                            onEdit(if (own) draft.ownSkills() else draft.inheritSkills())
-                        },
-                    ) {
-                        if (skills.isEmpty()) {
-                            Text(
-                                text = stringResource(R.string.setting_sub_agents_page_surface_no_skills),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        } else {
-                            skills.forEach { skill ->
-                                PickerRow(
-                                    label = skill.name,
-                                    description = skill.description.ifBlank { null },
-                                    checked = draft.skills.orEmpty().contains(skill.name),
-                                    onCheckedChange = { onEdit(draft.toggleSkill(skill.name, it)) },
                                 )
                             }
                         }

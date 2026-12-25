@@ -151,7 +151,8 @@ object OcrTransformer : InputMessageTransformer, KoinComponent {
             return "[Image: could not be read — the OCR model did not respond in time]"
         }
         val content = result.message.toText().ifBlank { "[ERROR, OCR failed]" }
-        Log.i(TAG, "performOcr: $content")
+        // OCR 结果就是图片里的文字，属于对话内容，发布版不写进 logcat (#2415)
+        Log.i(TAG, "performOcr: ${content.length} chars")
         val ocrResult = """
             <image_file_ocr>
                $content

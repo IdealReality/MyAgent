@@ -31,6 +31,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -168,10 +171,14 @@ fun ErrorCard(
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
+                    // 底部错误横幅是「回合已经失败」这种异步到达的结论：TalkBack 用户不滚动
+                    // 到列表底部就永远不知道它出现了。liveRegion(礼貌) 让新增/替换的错误标题
+                    // 被念出来，又不打断正在读的内容；关闭按钮仍是独立节点，不会被合并吞掉。
                     Text(
                         text = stringResource(explained.title),
                         style = MaterialTheme.typography.titleSmall,
                         color = MaterialTheme.colorScheme.onErrorContainer,
+                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                     )
                     Text(
                         text = stringResource(explained.reason),
@@ -284,6 +291,72 @@ fun ErrorCard(
                             fontFamily = FontFamily.Monospace,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
+                    }
+                }
+            }
+        }
+    }
+}
+/**
+ * Dismissible, non-error notices about how the last turn ended (tool step budget, wall clock,
+ * loop guard). They live next to the error cards because both are transient bottom-anchored
+ * banners, but they use the secondary container colour and never navigate to logs: nothing failed,
+ * the loop simply stopped before the model could finish.
+ *
+ * The text is decided by ChatService (it owns the string resources and the live limits); this
+ * composable only renders and dismisses.
+ */
+@Composable
+fun TurnNoticesDisplay(
+    notices: List<me.rerere.myagent.service.ChatService.TurnNotice>,
+    onDismiss: (Uuid) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    AnimatedVisibility(
+        visible = notices.isNotEmpty(),
+        enter = fadeIn() + slideInVertically { it / 2 },
+        exit = fadeOut() + slideOutVertically { it / 2 },
+        modifier = modifier,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 8.dp, vertical = 4.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            notices.forEach { notice ->
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    shadowElevation = 2.dp,
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 12.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        // 回合结束提示（步数/时长/重复调用）同样是异步结论，理由见错误卡片。
+                        Text(
+                            text = notice.text,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            modifier = Modifier
+                                .weight(1f)
+                                .semantics { liveRegion = LiveRegionMode.Polite },
+                        )
+                        IconButton(
+                            onClick = { onDismiss(notice.id) },
+                            modifier = Modifier.size(32.dp),
+                        ) {
+                            Icon(
+                                imageVector = HugeIcons.Cancel01,
+                                contentDescription = stringResource(R.string.chat_page_dismiss_notice),
+                                tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
                     }
                 }
             }

@@ -124,12 +124,10 @@ class SettingsPersistenceCoverageTest {
      * key would surface here rather than as a silent revert on the next app update.
      */
     @Test
-    fun `sub-agent archive folders and default-skill seeding are persisted`() {
+    fun `sub-agent archive folders are persisted`() {
         val keyNames = declaredKeys().values
 
         assertEquals("sub_agent_archive_folders", expectedKeyName("subAgentArchiveFolders"))
-        assertEquals("auto_enabled_default_skills", expectedKeyName("autoEnabledDefaultSkills"))
         assertTrue(keyNames.contains("sub_agent_archive_folders"))
-        assertTrue(keyNames.contains("auto_enabled_default_skills"))
     }
 }

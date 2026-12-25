@@ -1,6 +1,7 @@
 package me.rerere.tts.provider.providers
 
 import android.content.Context
+import me.rerere.common.http.await
 import android.util.Base64
 import android.util.Log
 import kotlinx.coroutines.flow.Flow
@@ -57,7 +58,7 @@ class QwenTTSProvider : TTSProvider<TTSProviderSetting.Qwen> {
             .post(requestBody.toString().toRequestBody("application/json".toMediaType()))
             .build()
 
-        httpClient.newCall(httpRequest).execute().use { response ->
+        httpClient.newCall(httpRequest).await().use { response ->
             if (!response.isSuccessful) {
                 val errorBody = response.body.string()
                 Log.e(

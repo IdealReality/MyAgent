@@ -71,6 +71,7 @@ import androidx.compose.material3.SheetValue
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.material3.rememberSwipeToDismissBoxState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -101,6 +102,7 @@ import me.rerere.ai.provider.ProviderManager
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.provider.TextGenerationParams
 import me.rerere.ai.provider.filterByKeywords
+import me.rerere.ai.provider.providers.openai.upgradedMediaKind
 import me.rerere.ai.registry.ModelRegistry
 import me.rerere.ai.util.firstEndpointUrl
 import me.rerere.ai.ui.UIMessage
@@ -152,23 +154,77 @@ fun SettingProviderDetailPage(id: Uuid, vm: SettingVM = koinViewModel()) {
     val context = LocalContext.current
 
     val onEdit = { newProvider: ProviderSetting ->
-        val newSettings = settings.copy(
-            providers = settings.providers.map {
-                if (newProvider.id == it.id) {
-                    newProvider
-                } else {
-                    it
+        // Transform against the store's current value rather than the composition's `settings`:
+        // a drag or an auto-upgrade can land while this screen is still one recomposition behind,
+        // and copying the stale snapshot would roll back whatever else changed in between.
+        vm.updateSettings { latest ->
+            latest.copy(
+                providers = latest.providers.map {
+                    if (newProvider.id == it.id) {
+                        newProvider
+                    } else {
+                        it
+                    }
                 }
-            }
-        )
-        vm.updateSettings(newSettings)
+            )
+        }
     }
     val onDelete = {
-        val newSettings = settings.copy(
-            providers = settings.providers - provider
-        )
-        vm.updateSettings(newSettings)
+        vm.updateSettings { latest ->
+            latest.copy(providers = latest.providers.filterNot { it.id == id })
+        }
         navController.popBackStack()
+    }
+
+    /**
+     * Reorders a model inside the settings transform.
+     *
+     * The drag hands over item keys (model ids) rather than indices, and the move is recomputed
+     * against the committed list inside the store's `transformLock`. That removes the stale-snapshot
+     * window entirely: reading `settingsFlow.value` or the composition's provider still races with a
+     * write that has not been published yet (the media-kind upgrade commits on entry), and reordering
+     * that older list would silently undo it. `toRow` is the drop row in the LazyColumn and is only
+     * consulted when the drop landed on a row that is not a model — the "kinds" header, or the drop
+     * indicator one row below the last model.
+     */
+    val onMoveModel: (fromKey: Any, toKey: Any?, toRow: Int, headerRows: Int) -> Unit = { fromKey, toKey, toRow, headerRows ->
+        vm.updateSettings { latest ->
+            val providerIndex = latest.providers.indexOfFirst { it.id == id }
+            if (providerIndex < 0) return@updateSettings latest
+            val current = latest.providers[providerIndex]
+            val models = current.models
+            val fromIndex = models.indexOfFirst { it.id == fromKey }
+            if (fromIndex < 0) return@updateSettings latest
+            val toIndex = reorderTargetIndex(models, toKey, toRow, headerRows)
+            if (toIndex < 0) return@updateSettings latest
+            val moved = current.moveMove(fromIndex, toIndex)
+            latest.copy(
+                providers = latest.providers.toMutableList().apply { set(providerIndex, moved) }
+            )
+        }
+    }
+
+    /**
+     * Commits the media-kind upgrade (see the effect in [ModelList]) inside the settings
+     * transform, so it cannot overwrite a reorder that landed in the same window.
+     */
+    val onUpgradeMediaKinds: () -> Unit = {
+        vm.updateSettings { latest ->
+            latest.copy(
+                providers = latest.providers.map { currentProvider ->
+                    if (currentProvider.id != id) {
+                        currentProvider
+                    } else {
+                        val upgraded = currentProvider.models.map { it.upgradedMediaKind() }
+                        if (upgraded == currentProvider.models) {
+                            currentProvider
+                        } else {
+                            currentProvider.copyProvider(models = upgraded)
+                        }
+                    }
+                }
+            )
+        }
     }
 
     Scaffold(
@@ -270,7 +326,9 @@ fun SettingProviderDetailPage(id: Uuid, vm: SettingVM = koinViewModel()) {
                 1 -> {
                     SettingProviderModelPage(
                         provider = provider,
-                        onEdit = onEdit
+                        onEdit = onEdit,
+                        onMoveModel = onMoveModel,
+                        onUpgradeMediaKinds = onUpgradeMediaKinds
                     )
                 }
 
@@ -423,11 +481,15 @@ private fun SettingProviderConfigPage(
 @Composable
 private fun SettingProviderModelPage(
     provider: ProviderSetting,
-    onEdit: (ProviderSetting) -> Unit
+    onEdit: (ProviderSetting) -> Unit,
+    onMoveModel: (fromKey: Any, toKey: Any?, toRow: Int, headerRows: Int) -> Unit,
+    onUpgradeMediaKinds: () -> Unit
 ) {
     ModelList(
         providerSetting = provider,
-        onUpdateProvider = onEdit
+        onUpdateProvider = onEdit,
+        onMoveModel = onMoveModel,
+        onUpgradeMediaKinds = onUpgradeMediaKinds
     )
 }
 
@@ -456,7 +518,9 @@ private fun SettingProviderAdvancedPage(
 @Composable
 private fun ModelList(
     providerSetting: ProviderSetting,
-    onUpdateProvider: (ProviderSetting) -> Unit
+    onUpdateProvider: (ProviderSetting) -> Unit,
+    onMoveModel: (fromKey: Any, toKey: Any?, toRow: Int, headerRows: Int) -> Unit,
+    onUpgradeMediaKinds: () -> Unit,
 ) {
     val providerManager = koinInject<ProviderManager>()
     val toaster = LocalToaster.current
@@ -484,9 +548,33 @@ private fun ModelList(
     var expanded by rememberSaveable { mutableStateOf(true) }
     val lazyListState = rememberLazyListState()
     val reorderableLazyListState = rememberReorderableLazyListState(lazyListState) { from, to ->
-        onUpdateProvider(providerSetting.moveMove(from.index, to.index))
+        // `from`/`to` are LazyColumn row indices, but the list is not all models: the "kinds"
+        // summary row sits above them (and the empty-state row replaces them entirely), so a raw
+        // index points one row off and can even be one past the end when a drag is released on the
+        // drop indicator. Passing that to `removeAt` is what crashed with
+        // `IndexOutOfBoundsException: Index 8 out of bounds for length 8`.
+        //
+        // Hand the keys over instead and let the settings transform resolve them against the
+        // committed model list — indices from this composition (or from a write that has not been
+        // published yet) must never be used to pick the rows being reordered.
+        onMoveModel(from.key, to.key, to.index, if (providerSetting.models.isNotEmpty()) 1 else 0)
     }
 
+    // 旧条目升级：聚合网关的模型列表里，图片/视频模型过去都以 CHAT 存下，于是它们不出现在
+    // 生图/生视频选择器。这里按 id 推断一次并原地改类型；只升不降，用户手改过的类型不会被覆盖。
+    //
+    // 判据用组合参数（只决定"要不要跑"），真正的写回走 store transform：直接提交
+    // `providerSetting.copyProvider(...)` 会用这份快照整对象覆盖，把同一时间窗里刚发生的一次
+    // 拖动结果回退掉（拖动也走 transform，两者顺序因此由 transformLock 串行化）。
+    //
+    // Key 用 provider id，不用 models：models 一变就重启会让每次拖动都再评估一次迁移，并在
+    // "已排队但未发布"的窗口里再写一遍盘。迁移是历史数据的一次性动作，进页面跑一次即可，
+    // transform 内部才是幂等判据。
+    LaunchedEffect(providerSetting.id) {
+        if (providerSetting.models.any { it.upgradedMediaKind() != it }) {
+            onUpgradeMediaKinds()
+        }
+    }
     Box(modifier = Modifier.fillMaxSize()) {
         LazyColumn(
             modifier = Modifier
@@ -502,6 +590,21 @@ private fun ModelList(
             state = lazyListState
         ) {
             // 模型列表
+            if (providerSetting.models.isNotEmpty()) {
+                val kindCounts = providerSetting.models.groupingBy { it.type }.eachCount()
+                item {
+                    Text(
+                        text = stringResource(
+                            R.string.setting_provider_page_model_kinds,
+                            kindCounts[ModelType.CHAT] ?: 0,
+                            kindCounts[ModelType.IMAGE] ?: 0,
+                            kindCounts[ModelType.VIDEO] ?: 0,
+                        ),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
             if (providerSetting.models.isEmpty()) {
                 item {
                     Column(
@@ -1717,9 +1820,18 @@ private fun Model.enrichCapabilities(): Model {
     return if (supportedParameters.isNotEmpty()) {
         withWindow
     } else {
+        // The registry only knows headline chat models. Letting its "unknown id = text only"
+        // default win would erase the IMAGE/VIDEO modality that the gateway's model list inferred,
+        // so an already-media modality is kept as-is.
+        val registryOutput = ModelRegistry.MODEL_OUTPUT_MODALITIES.getData(modelId)
+        val output = if (outputModalities.any { it == Modality.IMAGE || it == Modality.VIDEO }) {
+            outputModalities
+        } else {
+            registryOutput
+        }
         withWindow.copy(
             inputModalities = ModelRegistry.MODEL_INPUT_MODALITIES.getData(modelId),
-            outputModalities = ModelRegistry.MODEL_OUTPUT_MODALITIES.getData(modelId),
+            outputModalities = output,
             abilities = ModelRegistry.MODEL_ABILITIES.getData(modelId),
         )
     }

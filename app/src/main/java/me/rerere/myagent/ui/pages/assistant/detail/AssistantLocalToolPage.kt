@@ -106,6 +106,10 @@ private fun AssistantLocalToolContent(
 ) {
     val ctx = LocalContext.current
     val localToolFactory = koinInject<LocalTools>()
+    // 向量组的组开关等于全局「向量索引模型」开关：没装模型时注册 vector_* 只会每轮报错。
+    val settingsStore = koinInject<me.rerere.myagent.data.datastore.SettingsStore>()
+    val settings by settingsStore.settingsFlow.collectAsStateWithLifecycle()
+    val embeddingEnabled = settings.embeddingEnabled
 
     // Group titles resolved once, outside any non-composable predicate, so the search filter can
     // match a group by its human name (which is how a Chinese-language user looks for "电池").
@@ -117,7 +121,7 @@ private fun AssistantLocalToolContent(
     // here, and the factory is the only authority on what a group actually produces.
     val groupTools: Map<LocalToolOption, List<String>> = remember(localToolFactory) {
         LocalToolGroups.all.associateWith { option ->
-            localToolFactory.getTools(listOf(option))
+            localToolFactory.getTools(listOf(option), inventory = true)
                 .map { it.name }
                 .filterNot { it in LocalTools.HIDDEN_TOOL_NAMES }
         }
@@ -211,8 +215,11 @@ private fun AssistantLocalToolContent(
             )
         } else CardGroup {
             visibleGroups.forEach { option ->
-                val enabled = option in enabledGroups
-                val available = option != LocalToolOption.Nfc || hasNfc
+                val alwaysOn = option in LocalToolGroups.defaultOn
+                // 默认组永远"已启用"：它们的总闸是全局设置（向量索引模型），单个工具仍可关。
+                val enabled = alwaysOn || option in enabledGroups
+                val available = (option != LocalToolOption.Nfc || hasNfc) &&
+                    (!alwaysOn || embeddingEnabled)
                 val tools = groupTools[option].orEmpty()
                 val offCount = tools.count { it in disabledTools }
                 // A search opens what it found; otherwise the user's own taps decide.
@@ -223,16 +230,21 @@ private fun AssistantLocalToolContent(
                     headlineContent = { Text(groupTitles[option].orEmpty()) },
                     supportingContent = {
                         Text(
-                            text = if (!available) {
-                                stringResource(R.string.assistant_page_local_tools_nfc_unavailable)
-                            } else if (offCount > 0) {
-                                stringResource(
+                            text = when {
+                                alwaysOn && !embeddingEnabled -> stringResource(
+                                    R.string.assistant_page_local_tools_vector_index_off
+                                )
+                                !available -> stringResource(R.string.assistant_page_local_tools_nfc_unavailable)
+                                alwaysOn -> stringResource(
+                                    R.string.assistant_page_local_tools_vector_index_desc,
+                                    tools.size,
+                                )
+                                offCount > 0 -> stringResource(
                                     R.string.assistant_page_local_tools_group_count_off,
                                     tools.size,
                                     offCount,
                                 )
-                            } else {
-                                stringResource(R.string.assistant_page_local_tools_group_count, tools.size)
+                                else -> stringResource(R.string.assistant_page_local_tools_group_count, tools.size)
                             }
                         )
                     },
@@ -254,7 +266,8 @@ private fun AssistantLocalToolContent(
                             }
                             Switch(
                                 checked = enabled && available,
-                                enabled = available,
+                                // 默认组没有自己的开关：它跟随全局设置，点它没有可持久化的语义。
+                                enabled = available && !alwaysOn,
                                 onCheckedChange = { setGroupEnabled(option, it) },
                             )
                         }

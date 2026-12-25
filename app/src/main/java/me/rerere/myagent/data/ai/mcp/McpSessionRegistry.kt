@@ -37,6 +37,7 @@ import kotlinx.serialization.json.JsonObject
 import me.rerere.myagent.AppScope
 import me.rerere.myagent.data.datastore.SettingsStore
 import me.rerere.myagent.data.repository.SshHostRepository
+import me.rerere.myagent.data.secrets.AgentSecretsStore
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.time.Duration.Companion.seconds
 import kotlin.uuid.Uuid
@@ -551,8 +552,24 @@ internal class McpSessionRegistry(
 
     private fun HttpRequestBuilder.appendResolvedHeaders(config: McpServerConfig) {
         headers.appendAll(StringValues.build {
-            config.resolvedHeaders().forEach { (name, value) -> append(name, value) }
+            config.resolvedHeaders().forEach { (name, value) -> append(name, resolveHeaderSecret(value)) }
         })
+    }
+
+    /**
+     * 请求头值写成 `secret:<name>` 时，从本机密钥库取值，而不是用字面量。
+     *
+     * 用途：中继通道要把 deviceKey 放进 `x-peer-key`，直连通道偶尔也要放 token。
+     * 直接写进配置等于把凭据明文存进 Settings 并随备份外流；写成引用后配置里只有键名，
+     * 值只在发请求时本地解密，模型上下文里也只看得到键名。
+     *
+     * 键名不存在时返回空串（请求照发，由对端回 401/403），不抛异常打断连接状态机。
+     */
+    private fun resolveHeaderSecret(raw: String): String {
+        if (!raw.startsWith(SECRET_HEADER_PREFIX)) return raw
+        val key = raw.removePrefix(SECRET_HEADER_PREFIX).trim()
+        if (key.isEmpty()) return ""
+        return runCatching { AgentSecretsStore(context).get(key) }.getOrNull() ?: ""
     }
 
     private fun calculateBackoffDelay(attempt: Int): Long {
@@ -597,6 +614,9 @@ internal fun McpServerConfig.connectionKey(): McpConnectionKey = McpConnectionKe
         else -> ""
     },
 )
+
+/** 请求头值写成 `secret:<name>` 时，从 [AgentSecretsStore] 取值而不是用字面量。 */
+private const val SECRET_HEADER_PREFIX = "secret:"
 
 private fun hasSameConnectionParameters(
     left: McpServerConfig?,

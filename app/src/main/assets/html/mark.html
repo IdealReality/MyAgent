@@ -6,10 +6,10 @@
     <title>Markdown Preview</title>
 
     <!-- KaTeX for LaTeX math rendering -->
-    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.8/dist/katex.min.css">
+    <link rel="stylesheet" href="{{ASSET_BASE}}/vendor/katex/katex.min.css">
 
     <!-- Highlight.js for syntax highlighting -->
-    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/highlight.js@11.9.0/styles/atom-one-dark.min.css">
+    <link rel="stylesheet" href="{{ASSET_BASE}}/vendor/hljs-atom-one-dark.min.css">
 
     <style>
         body {
@@ -171,18 +171,35 @@
 <body>
     <div id="content"></div>
 
-    <script type="module">
-        // Import markdown-it and plugins using esm.sh
-        import MarkdownIt from 'https://esm.sh/markdown-it@14.0.0';
-        import vscodemarkdownItKatex from 'https://esm.sh/@vscode/markdown-it-katex'
-        import markdownItTaskLists from 'https://esm.sh/markdown-it-task-lists@2.1.1';
-
-        import katex from 'https://esm.sh/katex@0.16.8';
-        // mhchem 扩展: 支持 \ce{} 等化学公式语法
-        import 'https://esm.sh/katex@0.16.8/dist/contrib/mhchem.mjs';
-        import hljs from 'https://esm.sh/highlight.js@11.9.0';
-        import mermaid from 'https://esm.sh/mermaid@10.6.1';
-        import { Base64 } from 'https://esm.sh/js-base64@3.7.5';
+    <!-- 依赖全部走本地 asset：预览在离线/弱网下也必须能渲染。
+         之前整页从 esm.sh 现拉，一次超时就只剩白屏，且与「渲染失败」完全同形。 -->
+    <script src="{{ASSET_BASE}}/vendor/markdown-it.min.js"></script>
+    <script src="{{ASSET_BASE}}/vendor/markdown-it-task-lists.min.js"></script>
+    <script src="{{ASSET_BASE}}/vendor/math-plugin.js"></script>
+    <script src="{{ASSET_BASE}}/vendor/highlight.min.js"></script>
+    <script src="{{ASSET_BASE}}/vendor/katex/katex.min.js"></script>
+    <script src="{{ASSET_BASE}}/vendor/katex/contrib/mhchem.min.js"></script>
+    <!-- mermaid.min.js 3.4 MB，不在这里加载：绝大多数预览没有图，
+         同步解析它会把「文字出现」推迟几百毫秒。真出现 ```mermaid 块时再由
+         ensureMermaid() 注入（见 renderMarkdown）。 -->
+    <script>
+        // 资源缺失必须看得见：白屏会被当成「消息太长/还在渲染」，无从诊断。
+        if (!window.markdownit || !window.katex || !window.hljs || !window.markdownItKatex) {
+            document.getElementById('content').innerHTML =
+                '<p style="padding:16px;color:#f66">预览资源加载失败（vendor 缺失），请重新安装应用。</p>';
+        }
+    </script>
+    <script>
+        const MarkdownIt = window.markdownit;
+        const vscodemarkdownItKatex = window.markdownItKatex;
+        const markdownItTaskLists = window.markdownitTaskLists;
+        // katex / hljs / mermaid 由 UMD 直接挂在全局（var）；这里再 `const katex = window.katex`
+        // 会在同一全局作用域重复声明并抛 SyntaxError，整段脚本不执行 → 白屏（已由 CDP 实测捕获）。
+        // 直接引用全局即可，保留这三行注释是为了别再改回去。
+        // 原生 base64 解码（只用于还原内嵌图片），省掉 js-base64 这个依赖
+        const Base64 = {
+            decode: (s) => new TextDecoder().decode(Uint8Array.from(atob(s), (c) => c.charCodeAt(0))),
+        };
 
         // Configure markdown-it
         const md = new MarkdownIt({
@@ -233,13 +250,33 @@
             return defaultFenceRenderer(tokens, idx, options, env, renderer);
         };
 
-        // Configure mermaid
-        mermaid.initialize({
-            startOnLoad: false,
-            theme: window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'default',
-            securityLevel: 'loose',
-            fontFamily: 'inherit'
-        });
+        // Configure mermaid — 只在真的出现图时加载（3.4 MB 不该每次预览都解析）。
+        function ensureMermaid() {
+            if (window.mermaid) return Promise.resolve(window.mermaid);
+            if (window.__mermaidLoading) return window.__mermaidLoading;
+            window.__mermaidLoading = new Promise(function (resolve, reject) {
+                var script = document.createElement('script');
+                script.src = '{{ASSET_BASE}}/mermaid.min.js';
+                script.onload = function () {
+                    try {
+                        mermaid.initialize({
+                            startOnLoad: false,
+                            theme: window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'default',
+                            securityLevel: 'strict',
+                            fontFamily: 'inherit'
+                        });
+                        resolve(mermaid);
+                    } catch (e) {
+                        reject(e);
+                    }
+                };
+                script.onerror = function () {
+                    reject(new Error('mermaid.min.js 加载失败'));
+                };
+                document.head.appendChild(script);
+            });
+            return window.__mermaidLoading;
+        }
 
         // The markdown content to render (base64 encoded)
         const markdownBase64 = `{{MARKDOWN_BASE64}}`;
@@ -258,14 +295,6 @@
                 // Process with markdown-it
                 const html = md.render(markdownContent);
                 document.getElementById('content').innerHTML = html;
-
-                // Render mermaid diagrams
-                const mermaidElements = document.querySelectorAll('.mermaid');
-                if (mermaidElements.length > 0) {
-                    await mermaid.run({
-                        nodes: mermaidElements
-                    });
-                }
 
                 // Render KaTeX math
                 document.querySelectorAll('.math.inline').forEach(el => {
@@ -298,6 +327,25 @@
                     link.target = '_blank';
                     link.rel = 'noopener noreferrer';
                 });
+
+                // Render mermaid diagrams LAST: loading mermaid must not delay text/math/links.
+                // A failed load degrades that one block to its source instead of breaking the page.
+                const mermaidElements = document.querySelectorAll('.mermaid');
+                if (mermaidElements.length > 0) {
+                    try {
+                        const mermaidApi = await ensureMermaid();
+                        await mermaidApi.run({
+                            nodes: mermaidElements
+                        });
+                    } catch (e) {
+                        console.warn('Mermaid render failed:', e);
+                        mermaidElements.forEach(el => {
+                            el.style.whiteSpace = 'pre-wrap';
+                            el.style.textAlign = 'left';
+                            el.style.opacity = '0.7';
+                        });
+                    }
+                }
             } catch (error) {
                 console.error('Error rendering markdown:', error);
                 document.getElementById('content').innerHTML = '<p>Error rendering markdown content: ' + error.message + '</p>';
@@ -306,9 +354,6 @@
 
         // Call the render function
         renderMarkdown();
-    </script>
-    <script nomodule>
-        alert('您的系统WebView不支持 ES Modules，请升级WebView或者系统!');
     </script>
 </body>
 </html>

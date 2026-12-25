@@ -1066,7 +1066,7 @@ private fun StepTTSConfiguration(
     // API Key
     FormItem(
         label = { Text(stringResource(R.string.setting_tts_page_api_key)) },
-        description = { Text("从阶跃星辰官网获取密钥: platform.stepfun.com/interface-key") }
+        description = { Text(stringResource(R.string.setting_tts_page_stepfun_key_desc)) }
     ) {
         OutlinedTextField(
             value = setting.apiKey,
@@ -1074,7 +1074,7 @@ private fun StepTTSConfiguration(
                 onValueChange(setting.copy(apiKey = newApiKey))
             },
             modifier = Modifier.fillMaxWidth(),
-            placeholder = { Text("从阶跃星辰官网获取密钥") },
+            placeholder = { Text(stringResource(R.string.setting_tts_page_stepfun_key_placeholder)) },
         )
     }
 
@@ -1179,7 +1179,7 @@ private fun StepTTSConfiguration(
 
     FormItem(
         label = { Text("Response Format") },
-        description = { Text("音频编码格式 (注意 StepFun API 字段名为 camelCase)") }
+        description = { Text(stringResource(R.string.setting_tts_page_stepfun_audio_format_desc)) }
     ) {
         SelectTextField(
             value = setting.responseFormat,
@@ -1197,7 +1197,7 @@ private fun StepTTSConfiguration(
     // Speed
     FormItem(
         label = { Text(stringResource(R.string.setting_tts_page_speed)) },
-        description = { Text("语速 (0.5 - 2.0, 1.0 为正常)") }
+        description = { Text(stringResource(R.string.setting_tts_page_stepfun_speed_desc)) }
     ) {
         OutlinedNumberInput(
             value = setting.speed,
@@ -1214,7 +1214,7 @@ private fun StepTTSConfiguration(
     // Volume
     FormItem(
         label = { Text("Volume") },
-        description = { Text("音量 (0.1 - 2.0, 1.0 为正常)") }
+        description = { Text(stringResource(R.string.setting_tts_page_stepfun_volume_desc)) }
     ) {
         OutlinedNumberInput(
             value = setting.volume,
@@ -1233,7 +1233,7 @@ private fun StepTTSConfiguration(
 
     FormItem(
         label = { Text("Sample Rate") },
-        description = { Text("采样率 (Hz)") }
+        description = { Text(stringResource(R.string.setting_tts_page_stepfun_sample_rate_desc)) }
     ) {
         SelectTextField(
             value = setting.sampleRate.toString(),
@@ -1250,7 +1250,7 @@ private fun StepTTSConfiguration(
     // Instruction (仅 stepaudio-2.5-tts 生效)
     FormItem(
         label = { Text("Instruction") },
-        description = { Text("全局语境指令, 仅 stepaudio-2.5-tts 生效 (≤200 字符, 留空不下发)") }
+        description = { Text(stringResource(R.string.setting_tts_page_stepfun_context_desc)) }
     ) {
         OutlinedTextField(
             value = setting.instruction,
@@ -1261,7 +1261,7 @@ private fun StepTTSConfiguration(
                 }
             },
             modifier = Modifier.fillMaxWidth(),
-            placeholder = { Text("例如: 语气温柔, 语速偏慢") },
+            placeholder = { Text(stringResource(R.string.setting_tts_page_stepfun_context_placeholder)) },
             minLines = 2,
             maxLines = 4,
         )
@@ -1277,7 +1277,7 @@ private fun VolcengineTTSConfiguration(
 
     FormItem(
         label = { Text("API Key") },
-        description = { Text("请填写豆包语音控制台的 API Key，不是火山方舟控制台的 API Key。") }
+        description = { Text(stringResource(R.string.setting_tts_page_doubao_api_key_desc)) }
     ) {
         OutlinedTextField(
             value = setting.apiKey,
@@ -1305,8 +1305,8 @@ private fun VolcengineTTSConfiguration(
         )
     }
     FormItem(
-        label = { Text("资源 ID") },
-        description = { Text("需与已开通的服务和音色匹配，默认 seed-tts-2.0。") }
+        label = { Text(stringResource(R.string.setting_tts_page_doubao_resource_id_label)) },
+        description = { Text(stringResource(R.string.setting_tts_page_doubao_resource_id_desc)) }
     ) {
         OutlinedTextField(
             value = setting.resourceId,
@@ -1316,8 +1316,8 @@ private fun VolcengineTTSConfiguration(
         )
     }
     FormItem(
-        label = { Text("音色 ID") },
-        description = { Text("填写控制台中的音色 ID，默认使用 VV 音色。") }
+        label = { Text(stringResource(R.string.setting_tts_page_doubao_voice_id_label)) },
+        description = { Text(stringResource(R.string.setting_tts_page_doubao_voice_id_desc)) }
     ) {
         OutlinedTextField(
             value = setting.speaker,
@@ -1328,7 +1328,7 @@ private fun VolcengineTTSConfiguration(
     }
     FormItem(
         label = { Text(stringResource(R.string.setting_tts_page_speed)) },
-        description = { Text("范围 -50～100，0 为正常语速，-50 为半速，100 为两倍速。") }
+        description = { Text(stringResource(R.string.setting_tts_page_doubao_speed_desc)) }
     ) {
         OutlinedNumberInput(
             value = setting.speechRate,

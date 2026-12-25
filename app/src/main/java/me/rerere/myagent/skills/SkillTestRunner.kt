@@ -33,9 +33,8 @@ import kotlin.uuid.Uuid
  *  7. unregisters the conversation, deletes it from Room, drops the session
  *
  * The skill body is inlined directly into the test prompt (rather than relying on the
- * `use_skill` tool surface) so the tester works regardless of whether the skill is in
- * `assistant.enabledSkills` — it's a pure "what would this prompt + this body produce"
- * smoke test.
+ * `use_skill` tool surface) so the tester measures a pure "what would this prompt + this body
+ * produce" smoke test, independent of the progressive loader's search step.
  *
  * Hard timeout: 2 minutes by default (overridable for tests). If the generation hasn't
  * settled by then, the run returns [TestRunState.Error] with code `tester_timeout` and

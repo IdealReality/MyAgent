@@ -49,11 +49,12 @@ import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -85,7 +86,10 @@ import dev.chrisbanes.haze.HazeInput
 import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.glass.hazeGlass
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import me.rerere.ai.core.ReasoningLevel
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ModelAbility
@@ -202,7 +206,7 @@ fun ChatInput(
     }
 
     val asr = LocalASRState.current
-    val asrState by asr.state.collectAsState()
+    val asrState by asr.state.collectAsStateWithLifecycle()
     val hapticFeedback = LocalHapticFeedback.current
     val soundEffectPlayer: SoundEffectPlayer = koinInject()
     LaunchedEffect(Unit) {
@@ -592,10 +596,14 @@ private fun ModelReasoningChip(
         ) {
             Box(modifier = Modifier.size(22.dp), contentAlignment = Alignment.Center) {
                 if (model != null) {
+                    // 品牌图会由 AutoAIIconFill 强制 fill = LocalContentColor（大多数 SVG 因此自适应亮暗），
+                    // 但少数 SVG 用内联 fill 覆盖样式表，浅色 logo 在浅色主题下会不可见。
+                    // 这里给它一个主题色底座：至少保住「有按钮」这一层可读性。要彻底解决得改成
+                    // 单色覆盖（css 加 !important），代价是丢掉品牌色，暂不这么做。
                     AutoAIIconFill(
                         name = model.modelId.ifBlank { model.displayName },
                         modifier = Modifier.size(20.dp),
-                        color = Color.Transparent,
+                        color = MaterialTheme.colorScheme.surfaceContainerHighest,
                         iconPadding = 2.dp,
                     )
                 } else {
@@ -961,6 +969,11 @@ private fun TextInputRow(
 private fun rememberPasteLongTextAsFileListener(state: ChatInputState): ReceiveContentListener {
     val settings = LocalSettings.current
     val filesManager: FilesManager = koinInject()
+    // ReceiveContentListener is a synchronous callback on the UI thread (it must return
+    // "consumed" before the paste is acknowledged), so copies and text writes were blocking
+    // composition: pasting a screenshot or a multi-MB log froze the input until the file was
+    // on disk. Acknowledge immediately and attach the files when they land.
+    val scope = rememberCoroutineScope()
     return remember(
         settings.displaySetting.pasteLongTextAsFile, settings.displaySetting.pasteLongTextThreshold
     ) {
@@ -970,11 +983,12 @@ private fun rememberPasteLongTextAsFileListener(state: ChatInputState): ReceiveC
                     transferableContent.consume { item ->
                         val uri = item.uri
                         if (uri != null) {
-                            state.addImages(
-                                filesManager.createChatFilesByContents(
-                                    listOf(uri)
-                                )
-                            )
+                            scope.launch {
+                                val uris = withContext(Dispatchers.IO) {
+                                    filesManager.createChatFilesByContents(listOf(uri))
+                                }
+                                state.addImages(uris)
+                            }
                         }
                         uri != null
                     }
@@ -984,8 +998,12 @@ private fun rememberPasteLongTextAsFileListener(state: ChatInputState): ReceiveC
                     transferableContent.consume { item ->
                         val text = item.text?.toString()
                         if (text != null && text.length > settings.displaySetting.pasteLongTextThreshold) {
-                            val document = filesManager.createChatTextFile(text)
-                            state.addFiles(listOf(document))
+                            scope.launch {
+                                val document = withContext(Dispatchers.IO) {
+                                    filesManager.createChatTextFile(text)
+                                }
+                                state.addFiles(listOf(document))
+                            }
                             true
                         } else {
                             false

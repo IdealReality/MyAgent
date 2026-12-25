@@ -28,6 +28,33 @@ import java.io.File
 
 private const val MAX_UPLOAD_FILE_SIZE_BYTES = 20 * 1024 * 1024 // 20 MB
 
+/**
+ * Folders under `filesDir` that this route may serve.
+ *
+ * The old check only rejected `..` and kept everything inside filesDir, which still exposed
+ * `datastore/` (every provider API key sits there in clear text), `logs/`, `known_hosts` and the
+ * browser profile to any client that could reach the API. Restricting to the managed-file
+ * folders keeps the web UI's image/file previews working while closing that path.
+ */
+private val SERVED_FILE_FOLDERS = setOf(
+    me.rerere.myagent.data.files.FileFolders.UPLOAD,
+    me.rerere.myagent.data.files.FileFolders.IMAGES,
+    me.rerere.myagent.data.files.FileFolders.VIDEOS,
+    me.rerere.myagent.data.files.FileFolders.TOOL_OUTPUTS,
+    me.rerere.myagent.data.files.FileFolders.SKILLS,
+    me.rerere.myagent.data.files.FileFolders.FONTS,
+)
+
+/**
+ * Whether [relativePath] may be served: inside one of [SERVED_FILE_FOLDERS] and not trying to
+ * climb out of it. Pure so the allow-list stays unit tested (the route itself needs a Ktor runtime).
+ */
+internal fun isServableFilePath(relativePath: String): Boolean {
+    if (relativePath.contains("..") || relativePath.startsWith("/")) return false
+    val rootFolder = relativePath.substringBefore('/')
+    return rootFolder in SERVED_FILE_FOLDERS
+}
+
 fun Route.filesRoutes(
     filesManager: FilesManager,
     context: Context
@@ -120,7 +147,7 @@ fun Route.filesRoutes(
                 ?: throw BadRequestException("Missing file path")
 
             // Validate path to prevent directory traversal attacks
-            if (relativePath.contains("..") || relativePath.startsWith("/")) {
+            if (!isServableFilePath(relativePath)) {
                 throw BadRequestException("Invalid file path")
             }
 

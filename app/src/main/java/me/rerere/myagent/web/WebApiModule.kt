@@ -11,11 +11,16 @@ import io.ktor.serialization.kotlinx.json.json
 import io.ktor.server.application.Application
 import io.ktor.server.application.install
 import io.ktor.server.auth.Authentication
+import io.ktor.server.auth.bearer
 import io.ktor.server.auth.authenticate
 import io.ktor.server.auth.jwt.jwt
 import io.ktor.server.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.server.plugins.statuspages.StatusPages
 import io.ktor.server.request.receive
+import io.ktor.server.auth.principal
+import io.ktor.server.application.createRouteScopedPlugin
+import io.ktor.server.application.ApplicationCallPipeline
+import io.ktor.server.auth.principal
 import io.ktor.server.response.respond
 import io.ktor.server.routing.post
 import io.ktor.server.routing.route
@@ -67,6 +72,7 @@ fun Application.configureWebApi(
     settingsStore: SettingsStore,
     filesManager: FilesManager,
     sshHostSocket: SshHostSocketHandler,
+    localWebSession: LocalWebSession = LocalWebSession(),
 ) {
     val jwtEnabled = settingsStore.settingsFlow.value.webServerJwtEnabled
 
@@ -89,6 +95,16 @@ fun Application.configureWebApi(
         }
     }
 
+    install(Authentication) {
+        bearer("local-session") {
+            realm = WEB_AUTH_REALM
+            authenticate { credential ->
+                if (localWebSession.accepts(credential.token)) {
+                    io.ktor.server.auth.UserIdPrincipal("local-session")
+                } else null
+            }
+        }
+    }
     if (jwtEnabled) {
         install(Authentication) {
             jwt("auth-jwt") {
@@ -139,6 +155,18 @@ fun Application.configureWebApi(
         }
     }
 
+    val apiSecurity = createRouteScopedPlugin("WebApiSecurity") {
+        onCall { call ->
+            if (call.request.headers["Sec-Fetch-Site"] == "cross-site") {
+                call.respond(HttpStatusCode.Forbidden, ErrorResponse("Cross-origin request denied", 403))
+                return@onCall
+            }
+            if (call.principal<Any>() == null) {
+                call.respond(HttpStatusCode.Unauthorized, ErrorResponse("Unauthorized", 401))
+            }
+        }
+    }
+
     routing {
         route("/api") {
             post("/auth/token") {
@@ -169,8 +197,13 @@ fun Application.configureWebApi(
 
             aiIconRoutes(context)
 
+            post("/auth/session") {
+                localWebSession.issue(call)
+            }
+
             if (jwtEnabled) {
-                authenticate("auth-jwt") {
+                authenticate("auth-jwt", "local-session", optional = true) {
+                    install(apiSecurity)
                     conversationRoutes(chatService, conversationRepo, folderRepo, settingsStore)
                     folderRoutes(chatService, folderRepo, settingsStore)
                     eventsRoutes(chatService, conversationRepo, folderRepo, settingsStore)
@@ -180,13 +213,16 @@ fun Application.configureWebApi(
                     sshHostSocketRoutes(sshHostSocket)
                 }
             } else {
-                conversationRoutes(chatService, conversationRepo, folderRepo, settingsStore)
+                authenticate("local-session") {
+                    install(apiSecurity)
+                    conversationRoutes(chatService, conversationRepo, folderRepo, settingsStore)
                 folderRoutes(chatService, folderRepo, settingsStore)
                 eventsRoutes(chatService, conversationRepo, folderRepo, settingsStore)
                 settingsRoutes(settingsStore)
                 filesRoutes(filesManager, context)
                 assetsRoutes(context)
                 sshHostSocketRoutes(sshHostSocket)
+                }
             }
         }
     }

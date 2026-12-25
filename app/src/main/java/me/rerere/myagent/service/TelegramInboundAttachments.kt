@@ -135,7 +135,7 @@ internal suspend fun downloadInboundAttachments(
         // Skip over-sized attachments without downloading.
         if (att.sizeBytes != null && att.sizeBytes > INBOUND_ATTACHMENT_SIZE_CAP_BYTES) {
             val sizeMb = att.sizeBytes / (1024.0 * 1024.0)
-            out.add(DownloadedAttachment(att, savedPath = null, skipReason = "exceeds 20 MB cap (${String.format("%.1f", sizeMb)} MB)"))
+            out.add(DownloadedAttachment(att, savedPath = null, skipReason = "exceeds 20 MB cap (${String.format(java.util.Locale.ROOT, "%.1f", sizeMb)} MB)"))
             continue
         }
 
@@ -194,7 +194,8 @@ internal fun buildAttachmentNote(downloads: List<DownloadedAttachment>): String 
         }
         val sizePart = att.sizeBytes?.let { bytes ->
             val mb = bytes / (1024.0 * 1024.0)
-            if (mb >= 0.1) String.format("%.1f MB", mb) else String.format("%d KB", bytes / 1024)
+            if (mb >= 0.1) String.format(java.util.Locale.ROOT, "%.1f MB", mb)
+            else String.format(java.util.Locale.ROOT, "%d KB", bytes / 1024)
         }
         val durPart = att.durationSec?.let { "${it}s" }
         val mimePart = att.mimeType

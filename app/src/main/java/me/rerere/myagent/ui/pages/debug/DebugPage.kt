@@ -41,11 +41,13 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.dokar.sonner.ToastType
 import kotlinx.coroutines.launch
 import me.rerere.common.android.Logging
+import me.rerere.myagent.R
 import me.rerere.myagent.data.model.Avatar
 import me.rerere.myagent.ui.components.ui.UIAvatar
 import me.rerere.myagent.ui.components.nav.BackButton
@@ -212,7 +214,7 @@ private fun MainPage(vm: DebugVM) {
                 )
             }
         ) {
-            Text("重置Chat模型")
+            Text(stringResource(R.string.debug_page_reset_chat_model))
         }
 
         Button(
@@ -220,7 +222,7 @@ private fun MainPage(vm: DebugVM) {
                 error("测试崩溃 ${Random.nextInt(0..1000)}")
             }
         ) {
-            Text("崩溃")
+            Text(stringResource(R.string.debug_page_crash))
         }
 
         Row(
@@ -232,7 +234,7 @@ private fun MainPage(vm: DebugVM) {
                 modifier = Modifier.weight(1f),
             )
             Button(onClick = { vm.refreshConversationCount() }) {
-                Text("刷新")
+                Text(stringResource(R.string.debug_page_refresh))
             }
         }
 
@@ -242,7 +244,7 @@ private fun MainPage(vm: DebugVM) {
                 toaster.show("正在创建 30MB 超大对话...")
             }
         ) {
-            Text("创建超大对话 (30MB)")
+            Text(stringResource(R.string.debug_page_create_oversized))
         }
 
         Button(
@@ -251,7 +253,7 @@ private fun MainPage(vm: DebugVM) {
                 toaster.show("正在创建 1024 条消息对话...")
             }
         ) {
-            Text("创建 1024 个消息的聊天")
+            Text(stringResource(R.string.debug_page_create_1024))
         }
 
         HorizontalDivider()
@@ -315,9 +317,9 @@ private fun RecoveryPage(vm: DebugVM) {
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
-        Text("设置中的助手数: ${settings.assistants.size}")
-        Text("聊天记录中的助手数: ${conversationAssistants?.size?.toString() ?: "..."}")
-        Text("缺失的助手数: ${missing?.size?.toString() ?: "..."}")
+        Text(stringResource(R.string.debug_page_assistants_in_settings, settings.assistants.size))
+        Text(stringResource(R.string.debug_page_assistants_in_history, conversationAssistants?.size?.toString() ?: "..."))
+        Text(stringResource(R.string.debug_page_assistants_missing, missing?.size?.toString() ?: "..."))
         missing?.forEach { (id, count) ->
             Text(
                 "$id ($count 个对话)",
@@ -327,7 +329,7 @@ private fun RecoveryPage(vm: DebugVM) {
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(onClick = { vm.scanConversationAssistants() }) {
-                Text("重新扫描")
+                Text(stringResource(R.string.debug_page_rescan))
             }
             Button(
                 enabled = !recovering && !settings.init && !missing.isNullOrEmpty(),
@@ -349,7 +351,7 @@ private fun RecoveryPage(vm: DebugVM) {
                     }
                 }
             ) {
-                Text("恢复")
+                Text(stringResource(R.string.debug_page_restore))
             }
         }
     }

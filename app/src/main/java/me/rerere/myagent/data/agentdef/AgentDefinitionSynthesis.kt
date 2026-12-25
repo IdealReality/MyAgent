@@ -30,7 +30,8 @@ fun AgentDefinition.toAssistant(parent: Assistant): Assistant = parent.copy(
     localTools = localTools ?: parent.localTools,
     disabledLocalTools = disabledLocalTools ?: parent.disabledLocalTools,
     mcpServers = mcpServers?.let(::parseUuidSet) ?: parent.mcpServers,
-    enabledSkills = skills ?: parent.enabledSkills,
+    // Skills are no longer per-assistant: every installed skill is reachable through
+    // `skill_search` / `use_skill`, so an expert has nothing to restrict here.
     // D9: the expert's private namespace *within the parent's workspace*. `workspaceId` is
     // inherited on purpose — the namespace is a subdirectory, not a separate workspace — and
     // this is inert unless the parent already enabled cold memory (T-06 gates the tools on

@@ -106,6 +106,12 @@ data class OrchestrationTree(
     /** P2-14d — true once the children have spent the ceiling, mirroring the P2-13 dispatch gate. */
     val budgetExceeded: Boolean get() = OrchestrationBudget.exceeded(totalTokens, budget)
 
+    /** Percentage of [budget] spent (floored), or null when no positive ceiling is configured. */
+    val budgetPercentUsed: Int? get() = OrchestrationBudget.usedPercent(totalTokens, budget)
+
+    /** True from 80% of the ceiling until the dispatch gate would refuse at 100%. Display only. */
+    val budgetNearLimit: Boolean get() = OrchestrationBudget.nearLimit(totalTokens, budget)
+
     private fun sumOrNull(values: List<Double>): Double? = if (values.isEmpty()) null else values.sum()
 
     private fun sumOrNull(values: List<Long>): Long? = if (values.isEmpty()) null else values.sum()

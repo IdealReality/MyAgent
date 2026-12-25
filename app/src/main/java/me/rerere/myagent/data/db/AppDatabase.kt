@@ -20,6 +20,7 @@ import me.rerere.myagent.data.db.dao.ScheduledJobDao
 import me.rerere.myagent.data.db.dao.ScheduledJobRunDao
 import me.rerere.myagent.data.db.dao.SshHostDao
 import me.rerere.myagent.data.db.dao.TelegramChatDao
+import me.rerere.myagent.data.db.dao.VectorChunkDao
 import me.rerere.myagent.data.db.dao.VmInstanceDao
 import me.rerere.myagent.data.db.dao.WorkspaceDAO
 import me.rerere.myagent.data.db.entity.ConversationEntity
@@ -34,6 +35,7 @@ import me.rerere.myagent.data.db.entity.ScheduledJobEntity
 import me.rerere.myagent.data.db.entity.ScheduledJobRunEntity
 import me.rerere.myagent.data.db.entity.SshHostEntity
 import me.rerere.myagent.data.db.entity.TelegramChatEntity
+import me.rerere.myagent.data.db.entity.VectorChunkEntity
 import me.rerere.myagent.data.db.entity.VmInstanceEntity
 import me.rerere.myagent.data.db.entity.WorkspaceEntity
 import me.rerere.myagent.data.db.migrations.Migration_16_17
@@ -66,8 +68,9 @@ import me.rerere.myagent.workflow.db.WorkflowRunEntity
         WorkspaceEntity::class,
         VmInstanceEntity::class,
         FolderEntity::class,
+        VectorChunkEntity::class,
     ],
-    version = 33,
+    version = 35,
     autoMigrations = [
         AutoMigration(from = 1, to = 2),
         AutoMigration(from = 2, to = 3),
@@ -120,6 +123,11 @@ import me.rerere.myagent.workflow.db.WorkflowRunEntity
         AutoMigration(from = 31, to = 32),
         // v33: 虚拟环境表（vm_instances）。纯新增表，Room 直接 CREATE。
         AutoMigration(from = 32, to = 33),
+        // v34: 向量库表（vector_chunk）。纯新增表 + 索引，Room 直接 CREATE。
+        AutoMigration(from = 33, to = 34),
+        // v35: conversation.participant_ids —— 同桌/群聊的参与者列表（JSON 数组，默认 "[]"）。
+        // 纯 ADD COLUMN 且带默认值，普通 auto-migration 足够；老会话读出来是空列表，行为不变。
+        AutoMigration(from = 34, to = 35),
     ]
 )
 @TypeConverters(TokenUsageConverter::class)
@@ -129,6 +137,8 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun conversationCompactionDao(): ConversationCompactionDAO
 
     abstract fun memoryDao(): MemoryDAO
+
+    abstract fun vectorChunkDao(): VectorChunkDao
 
     abstract fun genMediaDao(): GenMediaDAO
 

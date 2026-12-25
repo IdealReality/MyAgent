@@ -52,4 +52,28 @@ object OrchestrationBudget {
      */
     fun remaining(usedTokens: Long, budget: Long?): Long? =
         budget?.let { (it - usedTokens).coerceAtLeast(0L) }
+
+    /** Usage share of the ceiling at which the statistics footer switches to the warning colour. */
+    const val WARN_PERCENT = 80
+
+    /**
+     * Percentage of [budget] already spent, floored (79% stays 79 until 80% is actually reached),
+     * or null when there is no positive ceiling. A zero ceiling is already "exceeded by any usage"
+     * and has no meaningful percentage.
+     */
+    fun usedPercent(usedTokens: Long, budget: Long?): Int? {
+        if (budget == null || budget <= 0L) return null
+        val used = usedTokens.coerceAtLeast(0L)
+        return ((used.toDouble() / budget.toDouble()) * 100.0).toInt()
+    }
+
+    /**
+     * True once usage has reached [WARN_PERCENT] of the ceiling while the dispatch gate still
+     * allows the next dispatch ([exceeded] false). Display-only advisory — it never changes a
+     * decision; the gate stays [exceeded].
+     */
+    fun nearLimit(usedTokens: Long, budget: Long?): Boolean {
+        if (budget == null || exceeded(usedTokens, budget)) return false
+        return (usedPercent(usedTokens, budget) ?: 0) >= WARN_PERCENT
+    }
 }

@@ -172,7 +172,25 @@ private fun createSettingsDataStore(context: Context): DataStore<Preferences> {
 class SettingsStore(
     context: Context,
     scope: AppScope,
+    /**
+     * 行为记忆：设置写入的唯一钩子（顶层 key diff → 行为流）。
+     * 可选参数，单测构造时传 null；生产由 DI 注入。
+     */
+    private val behaviorRecorder: me.rerere.myagent.data.behavior.BehaviorRecorder? = null,
 ) : KoinComponent {
+
+    /**
+     * 行为记忆的实际入口。
+     *
+     * 构造期由 DI 注入会形成依赖环：SettingsStore → BehaviorRecorder → AssistantMemoryEngine
+     * → MemoryVectorIndex → VectorStore → SettingsStore，Koin 在启动时无限递归、直接
+     * StackOverflowError（2026-11-21 实测）。设置写入发生在依赖图建好之后，所以这里改成
+     * 首次用到时才向 Koin 取；测试仍可显式传 [behaviorRecorder] 覆盖。
+     */
+    private val settingsBehaviorRecorder: me.rerere.myagent.data.behavior.BehaviorRecorder?
+        get() = behaviorRecorder
+            ?: runCatching { getKoin().get<me.rerere.myagent.data.behavior.BehaviorRecorder>() }
+                .getOrNull()
     companion object {
         // 版本号
         val VERSION = intPreferencesKey("data_version")
@@ -218,8 +236,7 @@ class SettingsStore(
         // Names of bundled skills the user explicitly deleted; the seed pass skips these
         // (see Settings.deletedBundledSkills). Missing key -> emptySet(), no migration.
         val DELETED_BUNDLED_SKILLS = stringPreferencesKey("deleted_bundled_skills")
-        val SKILL_GROUPS = stringPreferencesKey("skill_groups")
-        // 未分组技能的显示顺序（技能名列表）。组内顺序存在 SkillGroup.skillNames 里。
+        // 技能列表的显示顺序（技能名列表）。
         val SKILL_ORDER = stringPreferencesKey("skill_order")
 
         // 助手
@@ -228,12 +245,9 @@ class SettingsStore(
         /** 应用级系统提示词：所有助手共用的最底层人格段，持久化在 settings 里。 */
         val GLOBAL_SYSTEM_PROMPT = stringPreferencesKey("global_system_prompt")
         val ASSISTANT_TAGS = stringPreferencesKey("assistant_tags")
-        // 这两个字段此前只存在于 `Settings` 数据类里, 没有对应 key, 也就没进逐键读写管道:
-        // 值只活在 settingsFlow 的内存快照中, 本进程内看着生效, 重启/升级后又回到默认值
-        // (子智能体归档夹显示「不归入」; 默认技能播种标记归零). 由
-        // SettingsPersistenceCoverageTest 守住这条不变量。
+        // 此前只存在于 `Settings` 数据类里、没有对应 key 的字段会重启回默认值，
+        // 由 SettingsPersistenceCoverageTest 守住这条不变量。
         val SUB_AGENT_ARCHIVE_FOLDERS = stringPreferencesKey("sub_agent_archive_folders")
-        val AUTO_ENABLED_DEFAULT_SKILLS = stringPreferencesKey("auto_enabled_default_skills")
         // IDs of built-in assistants the user explicitly deleted. The re-seed pass on
         // settings load skips these, otherwise deleting the built-in 「默认助手」 would just
         // re-add it on the next read.
@@ -267,6 +281,10 @@ class SettingsStore(
         val SELECTED_TTS_PROVIDER = stringPreferencesKey("selected_tts_provider")
         val DEFAULT_TTS_PLAYBACK_SPEED = floatPreferencesKey("default_tts_playback_speed")
 
+        // Embedding（记忆检索用的本地向量模型）
+        val EMBEDDING_MODEL_PATH = stringPreferencesKey("embedding_model_file")
+        val EMBEDDING_ENABLED = booleanPreferencesKey("embedding_enabled")
+
         // ASR
         val ASR_PROVIDERS = stringPreferencesKey("asr_providers")
         val SELECTED_ASR_PROVIDER = stringPreferencesKey("selected_asr_provider")
@@ -277,6 +295,10 @@ class SettingsStore(
         val WEB_SERVER_JWT_ENABLED = booleanPreferencesKey("web_server_jwt_enabled")
         val WEB_SERVER_ACCESS_PASSWORD = stringPreferencesKey("web_server_access_password")
         val WEB_SERVER_LOCALHOST_ONLY = booleanPreferencesKey("web_server_localhost_only")
+        // Backup encryption passphrase. Stored as a plain string next to the other credentials;
+        // the point is that the *archive* is not readable without it, not that the local copy is.
+        val BACKUP_PASSWORD = stringPreferencesKey("backup_password")
+
 
         // Floating ball (always-available quick chat)
         val FLOATING_BALL_ENABLED = booleanPreferencesKey("floating_ball_enabled")
@@ -357,7 +379,6 @@ class SettingsStore(
 
                 preferences[PROVIDERS] = JsonInstant.encodeToString(settings.providers)
                 preferences[DELETED_BUNDLED_SKILLS] = JsonInstant.encodeToString(settings.deletedBundledSkills)
-                preferences[SKILL_GROUPS] = JsonInstant.encodeToString(settings.skillGroups)
                 preferences[SKILL_ORDER] = JsonInstant.encodeToString(settings.skillOrder)
 
                 preferences[ASSISTANTS] = JsonInstant.encodeToString(settings.assistants)
@@ -368,8 +389,6 @@ class SettingsStore(
                 preferences[ASSISTANT_TAGS] = JsonInstant.encodeToString(settings.assistantTags)
                 preferences[SUB_AGENT_ARCHIVE_FOLDERS] =
                     JsonInstant.encodeToString(settings.subAgentArchiveFolders)
-                preferences[AUTO_ENABLED_DEFAULT_SKILLS] =
-                    JsonInstant.encodeToString(settings.autoEnabledDefaultSkills)
                 preferences[SUB_AGENT_GLOBAL_CONCURRENCY_CAP] =
                     settings.subAgentGlobalConcurrencyCap.coerceIn(
                         SubAgentDefaults.MIN_GLOBAL_CONCURRENCY_CAP,
@@ -397,6 +416,8 @@ class SettingsStore(
                     preferences[SELECTED_TTS_PROVIDER] = it.toString()
                 } ?: preferences.remove(SELECTED_TTS_PROVIDER)
                 preferences[DEFAULT_TTS_PLAYBACK_SPEED] = settings.defaultTTSPlaybackSpeed.coerceIn(0.5f, 2.0f)
+                preferences[EMBEDDING_MODEL_PATH] = settings.embeddingModelFile
+                preferences[EMBEDDING_ENABLED] = settings.embeddingEnabled
                 preferences[ASR_PROVIDERS] = JsonInstant.encodeToString(settings.asrProviders)
                 settings.selectedASRProviderId?.let {
                     preferences[SELECTED_ASR_PROVIDER] = it.toString()
@@ -409,6 +430,8 @@ class SettingsStore(
                 preferences[WEB_SERVER_JWT_ENABLED] = settings.webServerJwtEnabled
                 preferences[WEB_SERVER_ACCESS_PASSWORD] = settings.webServerAccessPassword
                 preferences[WEB_SERVER_LOCALHOST_ONLY] = settings.webServerLocalhostOnly
+                preferences[BACKUP_PASSWORD] = settings.backupPassword
+
                 preferences[FLOATING_BALL_ENABLED] = settings.floatingBallEnabled
                 preferences[FLOATING_BALL_IDLE_SECONDS] = settings.floatingBallIdleSeconds.coerceIn(0, 60)
                 preferences[FLOATING_BALL_HIDDEN_ALPHA] = settings.floatingBallHiddenAlpha.coerceIn(10, 100)
@@ -500,12 +523,6 @@ class SettingsStore(
                         emptySet()
                     }
                 } ?: emptySet(),
-                skillGroups = preferences[SKILL_GROUPS]?.let { raw ->
-                    runCatching { JsonInstant.decodeFromString<List<SkillGroup>>(raw) }.getOrElse {
-                        Log.w(TAG, "Failed to decode skillGroups, using default", it)
-                        emptyList()
-                    }
-                } ?: emptyList(),
                 skillOrder = preferences[SKILL_ORDER]?.let { raw ->
                     runCatching { JsonInstant.decodeFromString<List<String>>(raw) }.getOrElse {
                         Log.w(TAG, "Failed to decode skillOrder, using default", it)
@@ -532,12 +549,6 @@ class SettingsStore(
                         emptyMap()
                     }
                 } ?: emptyMap(),
-                autoEnabledDefaultSkills = preferences[AUTO_ENABLED_DEFAULT_SKILLS]?.let { raw ->
-                    runCatching { JsonInstant.decodeFromString<Set<String>>(raw) }.getOrElse {
-                        Log.w(TAG, "Failed to decode autoEnabledDefaultSkills, using empty", it)
-                        emptySet()
-                    }
-                } ?: emptySet(),
                 subAgentGlobalConcurrencyCap =
                     (preferences[SUB_AGENT_GLOBAL_CONCURRENCY_CAP]
                         ?: SubAgentDefaults.GLOBAL_CONCURRENCY_CAP).coerceIn(
@@ -615,6 +626,8 @@ class SettingsStore(
                 selectedTTSProviderId = preferences[SELECTED_TTS_PROVIDER]?.let { runCatching { Uuid.parse(it) }.getOrNull() }
                     ?: DEFAULT_SYSTEM_TTS_ID,
                 defaultTTSPlaybackSpeed = preferences[DEFAULT_TTS_PLAYBACK_SPEED]?.coerceIn(0.5f, 2.0f) ?: 1.0f,
+                embeddingModelFile = preferences[EMBEDDING_MODEL_PATH] ?: "",
+                embeddingEnabled = preferences[EMBEDDING_ENABLED] ?: false,
                 asrProviders = preferences[ASR_PROVIDERS]?.let { raw ->
                     runCatching { JsonInstant.decodeFromString<List<ASRProviderSetting>>(raw) }.getOrElse {
                         Log.w(TAG, "Failed to decode asrProviders, using default", it)
@@ -645,6 +658,8 @@ class SettingsStore(
                 webServerJwtEnabled = preferences[WEB_SERVER_JWT_ENABLED] == true,
                 webServerAccessPassword = preferences[WEB_SERVER_ACCESS_PASSWORD] ?: "",
                 webServerLocalhostOnly = preferences[WEB_SERVER_LOCALHOST_ONLY] == true,
+                backupPassword = preferences[BACKUP_PASSWORD] ?: "",
+
                 floatingBallEnabled = preferences[FLOATING_BALL_ENABLED] == true,
                 floatingBallIdleSeconds = preferences[FLOATING_BALL_IDLE_SECONDS] ?: 3,
                 floatingBallHiddenAlpha = preferences[FLOATING_BALL_HIDDEN_ALPHA] ?: 50,
@@ -672,26 +687,10 @@ class SettingsStore(
             // key and model list with it. Rows removed by the user are already gone from the
             // list, so no "deleted ids" tombstone is needed any more: nothing re-adds them.
             val providers = ProviderSeedRules.sweepUnconfiguredBundled(it.providers).toMutableList()
-            var assistants = AssistantSeedRules.reseedAssistants(
+            val assistants = AssistantSeedRules.reseedAssistants(
                 stored = AssistantSeedRules.dropRemovedAssistants(it.assistants),
                 deletedIds = it.deletedBuiltInAssistantIds,
-            ).toMutableList()
-            // 应用自带 persona skill 已从 APK 移除：不再给默认助手补 agent-core。
-            assistants = assistants.toMutableList()
-            // One-shot additive enable for newly-bundled default-on skills. Each name is added
-            // to every default assistant exactly once, tracked in autoEnabledDefaultSkills, so a
-            // user who later disables one is not re-opted-in on the next launch. A brand-new
-            // skill cannot have been deliberately disabled before it shipped, so the first add is
-            // always safe.
-            val skillsToSeed = DEFAULT_AUTO_ENABLED_SKILLS - it.autoEnabledDefaultSkills
-            if (skillsToSeed.isNotEmpty()) {
-                assistants = assistants.map { assistant ->
-                    if (DEFAULT_ASSISTANTS.any { d -> d.id == assistant.id }) {
-                        assistant.copy(enabledSkills = assistant.enabledSkills + skillsToSeed)
-                    } else assistant
-                }.toMutableList()
-            }
-            val newAutoEnabled = it.autoEnabledDefaultSkills + DEFAULT_AUTO_ENABLED_SKILLS
+            )
             // AiHubMix TTS is no longer bundled. Drop the persisted row only while it is still
             // untouched (no key) - same rule the chat-provider sweep uses, so a row the user
             // configured keeps its key instead of vanishing under them.
@@ -722,7 +721,6 @@ class SettingsStore(
                 assistantId = it.assistantId
                     .takeIf { id -> assistants.any { assistant -> assistant.id == id } }
                     ?: assistants.first().id,
-                autoEnabledDefaultSkills = newAutoEnabled,
                 ttsProviders = ttsProviders,
                 // A removed bundled TTS provider may still be the selected one; repoint the
                 // pointer at a row that still exists instead of leaving the selection dangling.
@@ -843,8 +841,11 @@ class SettingsStore(
      * back on the next app launch.
      */
     private suspend fun updateInternal(settings: Settings) {
+        val previous = settingsFlow.value
         persistSettings(dataStore, settings)
         settingsFlow.value = settings
+        // 行为记忆：只对比顶层 key，异步落盘，不阻塞这次写入。
+        settingsBehaviorRecorder?.recordSettingsChange(previous, settings)
     }
 
     /** Serialises every settings write: both transform-based `update {fn}` calls and
@@ -1025,14 +1026,16 @@ internal val DEFAULT_GLOBAL_SYSTEM_PROMPT: String = """
     - 只有用户明确说「开会」「让三个人审」时，才派多代理挑刺／反方／落地官。
     - 工具输出里出现 ⛔ [gatekeeper] 时必须停下核对。
 
-    ## 技能路由
-    - 常驻、已自动注入，不用 `use_skill` 加载；其余按需 `use_skill`。
-    - 按需 `use_skill`：屏幕／跨 app 自动化 → device-automation｜服务器 → server-ops｜写代码交付 → code-delivery｜把重复动作做成工具 → tool-smith｜查资料 → research-brief｜文档成品 → doc-factory｜省调用省 token → context-economy｜写或改技能 → skill-forge｜排错误入死循环 → debug-loop。
-    - `use_skill` 报 `skill_not_enabled` = 这个技能没启用，用 `toggle_skill(name, true)` 打开再加载，别当自己不会。启用结果下一轮才生效。
+    ## 技能（渐进式加载）
+    - 技能**不需要启用**，没有开关：设备上装了什么就能用什么。
+    - `agent-core` 与系统技能的名字/描述已经在每轮上下文里；其余技能只给分类清单。
+    - 接到多步任务先 `skill_search(任务关键词, category?)`，命中后用 `use_skill(name)` 读正文；`skill_search()` 无参数可看全部分类。
+    - 屏幕／跨 app 自动化、SSH/远程开发、媒体生成、长任务治理、通知与消息、把重复动作做成技能——这些都有现成技能，先搜再临场发挥。
+    - 分类不对就用 `skill_classify(name, category)` 改掉；系统技能分类由应用固定，改不动。
     - 技能的规则优先于我的默认习惯。技能是方法，参数放项目文件。
 
     ## 记忆
-    - 跨会话知识走 `memory_recall`／`memory_write`；会话状态写 `/workspace/session-state.md`；工作日志与教训写 `/workspace/learnings/`。
+    - 跨会话知识走 `memory_recall`／`memory_write`；回忆「之前做过什么」（工具调用、改过的设置、去过的页面）走 `behavior_recall`；会话状态写 `/workspace/session-state.md`；工作日志与教训写 `/workspace/learnings/`。
     - 用户纠正、偏好、决定、专名、日期、路径当场落盘；纯闲聊不记。
     - 机械状态在 `/workspace/heartbeat/report-<日期>.md`，由定时任务每 12 小时刷新，需要时直接读，别重算。
 
@@ -1051,6 +1054,14 @@ data class Settings(
     val themeId: String = PresetThemes[0].id,
     val customThemes: List<CustomTheme> = emptyList(),
     val developerMode: Boolean = false,
+    /** 本地向量模型（GGUF）在磁盘上的绝对路径；空串表示没装。 */
+    val embeddingModelFile: String = "",
+    /**
+     * 是否启用本地嵌入模型：记忆检索的向量重排 + `vector_*` 工具（算向量 / 建向量库 /
+     * 语义检索）。两件事共用同一个编码器，所以只有一个开关和一个模型选择；关掉时记忆退回
+     * 字面检索，向量工具不出现在工具面里。
+     */
+    val embeddingEnabled: Boolean = false,
     val displaySetting: DisplaySetting = DisplaySetting(),
     val networkSetting: NetworkSetting = NetworkSetting(),
     val favoriteModels: List<Uuid> = emptyList(),
@@ -1115,14 +1126,6 @@ data class Settings(
      */
     val subAgentDispatchProfile: SubAgentDispatchProfile = SubAgentDispatchProfile.NEVER,
     /**
-     * Names of bundled default-on skills (see [DEFAULT_AUTO_ENABLED_SKILLS]) that have already
-     * been seeded into the default assistants' enabledSkills exactly once. It lets a
-     * newly-shipped skill auto-enable on upgrade while still respecting a later deliberate
-     * user-disable - once a name is recorded here it is never re-added, so toggling it off
-     * sticks across launches.
-     */
-    val autoEnabledDefaultSkills: Set<String> = emptySet(),
-    /**
      * Names of bundled skills the user explicitly deleted via [SkillManager.deleteSkill].
      * Recorded outside the skill directory (deletion wipes that directory, sentinel and
      * all), so [SkillManager.seedDefaultSkillsIfNeeded] can tell "never seeded" apart from
@@ -1131,14 +1134,8 @@ data class Settings(
      */
     val deletedBundledSkills: Set<String> = emptySet(),
     /**
-     * User-created skill groups. Each group carries an on/off switch so a whole batch of
-     * skills can be disabled in one tap without touching per-assistant `enabledSkills`.
-     * See [SkillGroup] / [SkillGroupRules].
-     */
-    val skillGroups: List<SkillGroup> = emptyList(),
-    /**
-     * Manual display order for ungrouped skills (drag-to-reorder on the Skills page).
-     * Group members are ordered by [SkillGroup.skillNames] instead. Empty = alphabetical.
+     * Manual display order for the skills list (drag-to-reorder on the Skills page).
+     * Empty = alphabetical within each category.
      */
     val skillOrder: List<String> = emptyList(),
     val assistantTags: List<Tag> = emptyList(),
@@ -1170,6 +1167,12 @@ data class Settings(
     val webServerJwtEnabled: Boolean = false,
     val webServerAccessPassword: String = "",
     val webServerLocalhostOnly: Boolean = false,
+    /**
+     * Backup encryption passphrase. When non-empty, exported archives are AES-GCM encrypted (see
+     * `BackupArchiveCrypto`) and restores of encrypted archives require the same value.
+     */
+    val backupPassword: String = "",
+
     /**
      * Always-available floating ball (quick chat overlay). Off by default: it needs
      * SYSTEM_ALERT_WINDOW and a persistent foreground service, so it stays strictly opt-in.
@@ -1229,6 +1232,8 @@ enum class AiLogLevel(val preferenceName: String) {
 @Serializable
 data class NetworkSetting(
     val userAgent: String = "",
+    /** 直连 huggingface.co 失败时是否改试 hf-mirror.com（只换 host，不改路径）。 */
+    val huggingFaceMirror: Boolean = true,
     val proxyUrl: String = "",
     val proxyUsername: String = "",
     val proxyPassword: String = "",
@@ -1342,6 +1347,12 @@ data class DisplaySetting(
     val ttsOnlyReadQuoted: Boolean = false,
     val ttsOnlyReadOutsideBrackets: Boolean = false,
     val autoPlayTTSAfterGeneration: Boolean = false,
+    /**
+     * With [autoPlayTTSAfterGeneration] on: start reading the reply while it is still streaming
+     * (one sentence at a time) instead of waiting for the whole message. Off restores the old
+     * "speak once, after generation" behaviour.
+     */
+    val ttsStreamWhileGenerating: Boolean = true,
     val pasteLongTextAsFile: Boolean = false,
     val pasteLongTextThreshold: Int = 1000,
     val sendOnEnter: Boolean = false,
@@ -1532,23 +1543,13 @@ private fun Model.findModelProviderFromList(providers: List<ProviderSetting>): P
 
 internal val DEFAULT_ASSISTANT_ID = Uuid.parse("0950e2dc-9bd5-4801-afa3-aa887aa36b4e")
 
-/**
- * Bundled skills the APK ships enabled-by-default. Empty since the persona skills
- * (`agent-core`, `autonomous-agent`) were removed from the APK: personality now lives in
- * [Settings.globalSystemPrompt] plus each assistant's own prompt. The mechanism stays so a
- * future bundled skill can still opt itself in exactly once via
- * [Settings.autoEnabledDefaultSkills].
- */
-internal val DEFAULT_AUTO_ENABLED_SKILLS: Set<String> = emptySet()
-
 internal val DEFAULT_ASSISTANTS = listOf(
     Assistant(
         id = DEFAULT_ASSISTANT_ID,
         name = "",
         systemPrompt = "",
-        // 不预置技能：应用自带的 persona skills 已移除，人格由
-        // Settings.globalSystemPrompt 与助手自己的提示词承担。
-        enabledSkills = emptySet(),
+        // 人格由 Settings.globalSystemPrompt 与助手自己的提示词承担。技能不需要启用，
+        // 所有技能都可通过 skill_search / use_skill 直接使用。
     ),
     Assistant(
         id = Uuid.parse("3d47790c-c415-4b90-9388-751128adb0a0"),
@@ -1556,7 +1557,6 @@ internal val DEFAULT_ASSISTANTS = listOf(
         // 应用级提示词（Settings.globalSystemPrompt）已提供同一套变量与人格说明，
         // 内置示例助手不再自带一份，避免两段人格叠加。
         systemPrompt = "",
-        enabledSkills = emptySet(),
     ),
 )
 

@@ -21,7 +21,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -38,6 +37,7 @@ import androidx.compose.ui.util.fastForEach
 import androidx.core.content.FileProvider
 import androidx.core.net.toFile
 import androidx.core.net.toUri
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.compose.AsyncImage
 import com.dokar.sonner.ToastType
 import me.rerere.ai.ui.UIMessagePart
@@ -61,7 +61,7 @@ internal fun MediaFileInputRow(
     val filesManager: FilesManager = koinInject()
     val context = LocalContext.current
     val toaster = LocalToaster.current
-    val managedFiles by filesManager.observe().collectAsState(initial = emptyList())
+    val managedFiles by filesManager.observe().collectAsStateWithLifecycle(initialValue = emptyList())
     val displayNameByRelativePath = remember(managedFiles) {
         managedFiles.associate { it.relativePath to it.displayName }
     }

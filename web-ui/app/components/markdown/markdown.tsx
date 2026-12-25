@@ -6,6 +6,7 @@ import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 import rehypeKatex from "rehype-katex";
 import rehypeRaw from "rehype-raw";
+import { usePrefersReducedMotion } from "~/hooks/use-prefers-reduced-motion";
 import { cn } from "~/lib/utils";
 import { getCodePreviewLanguage } from "~/components/workbench/code-preview-language";
 import { useOptionalWorkbench } from "~/components/workbench/workbench-context";
@@ -16,6 +17,12 @@ import "katex/dist/katex.min.css";
 import "katex/dist/contrib/mhchem.mjs";
 import "./markdown.css";
 import "streamdown/styles.css";
+
+const STREAM_ANIMATION = {
+  animation: "fadeIn",
+  sep: "word",
+  duration: 150,
+} as const;
 
 // Regex patterns for preprocessing
 const INLINE_LATEX_REGEX = /\\\((.+?)\\\)/g;
@@ -86,6 +93,7 @@ export default function Markdown({
 }: MarkdownProps) {
   const { t } = useTranslation("markdown");
   const workbench = useOptionalWorkbench();
+  const prefersReducedMotion = usePrefersReducedMotion();
   const displaySetting = useSettingsStore((state) => state.settings?.displaySetting);
   const processedContent = React.useMemo(() => preProcess(content), [content]);
   const handlePreviewCode = React.useCallback(
@@ -115,9 +123,9 @@ export default function Markdown({
         remarkPlugins={[remarkGfm, remarkMath]}
         rehypePlugins={[[rehypeKatex, { trust: true, strict: false }], rehypeRaw]}
         plugins={{ cjk: cjk }}
-        animated={{ animation: "fadeIn", sep: 'word', duration: 150 }}
+        animated={prefersReducedMotion ? false : STREAM_ANIMATION}
         isAnimating={isAnimating}
-        controls={{code: false, mermaid: false}}
+        controls={{ code: false, mermaid: false }}
         components={{
           pre: ({ children }) => <>{children}</>,
           code: ({ className, children, ...props }) => {
@@ -133,6 +141,7 @@ export default function Markdown({
                   code={code}
                   showLineNumbers={displaySetting?.showLineNumbers ?? false}
                   wrapLines={displaySetting?.codeBlockAutoWrap ?? false}
+                  deferHighlight={isAnimating}
                   onPreview={
                     allowCodePreview && workbench
                       ? () => {
@@ -159,14 +168,16 @@ export default function Markdown({
               const id = (href || "").trim();
 
               if (id.length === 6) {
+                // A real button: citations are actionable and must be reachable by keyboard.
                 return (
-                  <span
+                  <button
                     className="citation-badge"
                     onClick={() => onClickCitation?.(id)}
                     title={domain}
+                    type="button"
                   >
                     {domain}
-                  </span>
+                  </button>
                 );
               }
 

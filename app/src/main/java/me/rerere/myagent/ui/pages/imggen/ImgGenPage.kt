@@ -87,6 +87,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import me.rerere.ai.provider.ModelType
+import me.rerere.ai.provider.providers.openai.pickMediaModelId
 import me.rerere.ai.ui.ImageAspectRatio
 import me.rerere.common.android.appTempFolder
 import me.rerere.hugeicons.HugeIcons
@@ -249,6 +250,20 @@ private fun ImageGenScreen(
     val settings by vm.settingsStore.settingsFlow.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
     val toaster = LocalToaster.current
+
+    // The stored id can outlive its model (deleted provider entry), or point at a chat model from
+    // before gateway media models were tagged. Fall onto the first real image model instead of
+    // leaving the page on a "chat model" that cannot generate an image.
+    LaunchedEffect(settings.providers) {
+        val picked = pickMediaModelId(
+            currentId = settings.imageGenerationModelId,
+            models = settings.providers.flatMap { it.models },
+            type = ModelType.IMAGE,
+        ) ?: return@LaunchedEffect
+        if (picked != settings.imageGenerationModelId) {
+            vm.settingsStore.update { it.copy(imageGenerationModelId = picked) }
+        }
+    }
     var showSettingsSheet by remember { mutableStateOf(false) }
     val sheetState = rememberBottomSheetState(initialValue = SheetValue.Hidden)
 

@@ -217,6 +217,7 @@ fun settingsSearchIndex(
     nested(networkParent, Screen.SettingPreferencesNetwork, device, R.string.setting_page_preferences_network_first_output_timeout, R.string.setting_page_preferences_network_first_output_timeout_desc)
     nested(networkParent, Screen.SettingPreferencesNetwork, device, R.string.setting_page_preferences_network_stall_timeout, R.string.setting_page_preferences_network_stall_timeout_desc)
     nested(networkParent, Screen.SettingPreferencesNetwork, device, R.string.setting_page_preferences_network_stream_retries, R.string.setting_page_preferences_network_stream_retries_desc)
+    nested(networkParent, Screen.SettingPreferencesNetwork, device, R.string.setting_page_preferences_network_hf_mirror, R.string.setting_page_preferences_network_hf_mirror_desc)
 
     // Nested: web server
     val webParent = R.string.setting_page_web_server

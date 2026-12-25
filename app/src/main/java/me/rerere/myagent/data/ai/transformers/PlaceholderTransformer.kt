@@ -96,7 +96,9 @@ object DefaultPlaceholderProvider : PlaceholderProvider {
         }
 
         placeholder("char", { Text(stringResource(R.string.placeholder_char)) }) {
-            it.assistant.name.ifBlank { "assistant" }
+            // 助手名为空时回退到宿主应用名：以前回退成通用词 "assistant"，模型看到
+            // 「你是 assistant」没有任何身份线索，只能用先验知识猜（于是答出上游项目名）。
+            it.assistant.name.ifBlank { me.rerere.myagent.data.ai.HostIdentityPrompt.APP_NAME }
         }
 
         placeholder("user", { Text(stringResource(R.string.placeholder_user)) }) {

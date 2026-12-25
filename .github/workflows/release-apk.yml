@@ -82,15 +82,9 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Bootstrap web-ui lockfile
-        working-directory: web-ui
-        run: |
-          if [ -f bun.lock ]; then
-            echo "bun.lock present"
-          else
-            echo "bun.lock missing -> generating from pnpm-lock.yaml pins"
-            bun install
-          fi
+      # web-ui/bun.lock is tracked; :web:installWebUiDeps runs
+      # `bun install --frozen-lockfile`, so a dependency drift fails the build
+      # instead of silently re-resolving from package.json.
 
       # 签名密钥只存在于 Secrets 里；运行期写入 local.properties（该文件本就被 gitignore）。
       - name: Restore signing key

@@ -61,6 +61,17 @@ object LocalToolGroupPolicy {
         // Small orientation/status helpers used reactively all the time.
         LocalToolOption.StorageInfo,
         LocalToolOption.WifiInfo,
+        // Media generation. These are exactly the tools a text-only model cannot otherwise
+        // discover on its own: under the catalog it would have to guess that "draw me a
+        // picture" maps to a `tool_search` query before it could even see `generate_image`.
+        // Three tools (generate_image / edit_image / generate_video) is a cheap prefix for the
+        // capability, and the whole point of the card is that any chat model can schedule it.
+        LocalToolOption.ImageGeneration,
+        LocalToolOption.VideoGeneration,
+        // 向量库四工具。放进目录意味着「用向量搜一下」要先猜一个 tool_search 查询才能
+        // 看见 vector_search——而用户打开这个组的唯一目的就是让模型用它。四个工具是一份
+        // 便宜的固定前缀，换掉一次确定会浪费的往返。
+        LocalToolOption.VectorIndex,
     )
 
     /** True when [option] may be replaced by a catalog entry instead of a full schema. */

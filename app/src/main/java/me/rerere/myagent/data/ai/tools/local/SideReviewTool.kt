@@ -64,7 +64,7 @@ private suspend fun callSideChannel(
     val apiKey = endpoint.apiKey
         ?: EndpointRacer.splitValues(provider.apiKey).firstOrNull()
         ?: provider.apiKey
-    val path = provider.chatCompletionsPath.ifBlank { "/chat/completions" }
+    val path = ProviderSetting.OpenAI.CHAT_COMPLETIONS_PATH
     val url = base + path
 
     val userText = buildString {

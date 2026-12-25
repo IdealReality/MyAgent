@@ -82,126 +82,113 @@ import me.rerere.myagent.ui.theme.JetbrainsMono
 import me.rerere.myagent.utils.toDp
 import org.intellij.markdown.flavours.gfm.GFMFlavourDescriptor
 import org.intellij.markdown.html.HtmlGenerator
-import org.intellij.markdown.parser.MarkdownParser
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Element
 import org.jsoup.nodes.Node
 import org.jsoup.nodes.TextNode
 
-// ---- Preprocessing (mirrors Markdown.kt logic) ----
+// ---- HTML generation ----
 
 private const val TAG = "MarkdownNew"
-
-private val INLINE_LATEX_REGEX = Regex("\\\\\\((.+?)\\\\\\)")
-private val BLOCK_LATEX_REGEX = Regex("\\\\\\[(.+?)\\\\\\]", RegexOption.DOT_MATCHES_ALL)
-private val CODE_BLOCK_REGEX = Regex("```[\\s\\S]*?```|`[^`\n]*`", RegexOption.DOT_MATCHES_ALL)
-
-private fun preProcess(content: String): String {
-    val codeBlocks = mutableListOf<IntRange>()
-    CODE_BLOCK_REGEX.findAll(content).forEach { codeBlocks.add(it.range) }
-    fun isInCodeBlock(pos: Int) = codeBlocks.any { pos in it }
-
-    var result = INLINE_LATEX_REGEX.replace(content) { m ->
-        if (isInCodeBlock(m.range.first)) m.value else "$" + m.groupValues[1] + "$"
-    }
-    result = BLOCK_LATEX_REGEX.replace(result) { m ->
-        if (isInCodeBlock(m.range.first)) m.value else "$$" + m.groupValues[1] + "$$"
-    }
-    return result
-}
-
-// ---- HTML generation ----
 
 private val flavour by lazy {
     GFMFlavourDescriptor(makeHttpsAutoLinks = true, useSafeLinks = true)
 }
 
-private val parser by lazy { MarkdownParser(flavour) }
-
-private fun generateMarkdownHtml(content: String): String {
-    val preprocessed = preProcess(content)
-    val tree = parser.buildMarkdownTreeFromString(preprocessed)
-    return HtmlGenerator(preprocessed, tree, flavour).generateHtml()
-}
-
-
-// ---- 跑团卡名（信息串第二段） ----
 
 /**
- * 把 fence 头里的卡名摘出来：```html 情报卡 → 语言 html ＋ 卡名「情报卡」。
+ * 用已经解析好的 AST 生成 HTML。
  *
- * 返回「去掉卡名的正文」与「按 fence 顺序排列的卡名」。卡名必须在送进
- * markdown 库之前就拿掉：库只会把 info 首词当语言，多出来的词要么被丢掉、
- * 要么把 language class 弄脏，两条都不好收拾。
+ * 旧实现是「整段 markdown 再解析一次」，而调用方 [MarkdownBlock] 刚刚才为 `hasHtml` 判定
+ * 解析过一模一样的正文 —— 一条消息进滚动视口要付两遍 intellij-markdown 解析。现在两边
+ * 共用 [MarkdownParseResult]，只额外做一遍 HTML 生成 + Jsoup 解析。
  */
-private fun stripFenceTitles(content: String): Pair<String, List<String?>> {
-    val titles = mutableListOf<String?>()
-    val out = StringBuilder()
-    var open: String? = null
-    for (line in content.split("\n")) {
-        val trimmed = line.trimStart()
-        val marker = when {
-            trimmed.startsWith("```") -> "```"
-            trimmed.startsWith("~~~") -> "~~~"
-            else -> null
-        }
-        if (open == null) {
-            if (marker != null) {
-                open = marker
-                val info = trimmed.removePrefix(marker).trim()
-                if (info.isEmpty()) {
-                    titles.add(null)
-                    out.append(line)
-                } else {
-                    val parts = info.split(WHITESPACE_REGEX, limit = 2)
-                    val lang = parts.first()
-                    // 卡名允许用「地图卡」「#地图卡」「[地图卡]」，统一洗成纯文本。
-                    val rawTitle = parts.getOrNull(1)?.trim()
-                    val cardTitle = rawTitle
-                        ?.trim('#', '[', ']', '{', '}', ' ')
-                        ?.takeIf { it.isNotEmpty() }
-                    titles.add(cardTitle)
-                    out.append(line.take(line.length - trimmed.length))
-                        .append(marker)
-                        .append(lang)
-                }
-            } else {
-                out.append(line)
-            }
-        } else {
-            if (marker == open && trimmed.removePrefix(open).isBlank()) open = null
-            out.append(line)
-        }
-        out.append("\n")
-    }
-    return out.toString().removeSuffix("\n") to titles
-}
+private fun generateMarkdownHtml(result: MarkdownParseResult): String =
+    HtmlGenerator(result.preprocessed, result.astTree, flavour).generateHtml()
+
+
+// ---- 跑团卡名（信息串第二段）：解析在 Markdown.kt 的 parseMarkdown 里统一做 ----
 
 /** 生成文档，并把卡名按序贴到第 n 个 <pre> 上（DOM 顺序＝源文顺序）。 */
-private fun buildHtmlDocument(markdown: String): org.jsoup.nodes.Document {
-    val (stripped, titles) = stripFenceTitles(markdown)
-    val html = generateMarkdownHtml(stripped)
+private fun buildHtmlDocument(result: MarkdownParseResult): org.jsoup.nodes.Document {
+    val html = generateMarkdownHtml(result)
     val doc = runCatching { Jsoup.parse(html) }.getOrElse { Jsoup.parse("") }
-    if (titles.any { it != null }) {
+    if (result.cardTitles.any { it != null }) {
         doc.select("pre").forEachIndexed { index, pre ->
-            titles.getOrNull(index)?.let { pre.attr("data-rk-card", it) }
+            result.cardTitles.getOrNull(index)?.let { pre.attr("data-rk-card", it) }
         }
     }
     return doc
+}
+
+/**
+ * 已解析正文的 HTML 文档缓存（键＝正文）。
+ *
+ * 与 [MarkdownParseCache] 命中同一批内容：AST 命中之后还差一遍 HTML 生成 + Jsoup 解析，
+ * 这一层把这步也省掉。DOM 只在构建时写过 `data-rk-card`，之后只读，所以可以跨组合共享。
+ */
+private object MarkdownHtmlCache {
+    private const val MAX_ENTRIES = 16
+
+    private val docs = object : LinkedHashMap<String, org.jsoup.nodes.Document>(MAX_ENTRIES, 0.75f, true) {
+        override fun removeEldestEntry(
+            eldest: MutableMap.MutableEntry<String, org.jsoup.nodes.Document>
+        ): Boolean = size > MAX_ENTRIES
+    }
+
+    @Synchronized
+    fun get(key: String): org.jsoup.nodes.Document? = docs[key]
+
+    @Synchronized
+    fun put(key: String, doc: org.jsoup.nodes.Document) {
+        docs[key] = doc
+    }
+
+    @Synchronized
+    internal fun clearForTest() {
+        docs.clear()
+    }
+
+    @Synchronized
+    internal fun sizeForTest(): Int = docs.size
+}
+
+/** 取（或构建并缓存）正文对应的 HTML 文档。解析失败时与旧实现一样退化成空文档。 */
+private fun loadHtmlDocument(content: String, parsed: MarkdownParseResult?): org.jsoup.nodes.Document {
+    MarkdownHtmlCache.get(content)?.let { return it }
+    val result = parsed ?: MarkdownParseCache.getOrParse(content)
+    val doc = buildHtmlDocument(result)
+    MarkdownHtmlCache.put(content, doc)
+    return doc
+}
+
+/**
+ * 后台预热一条正文的 HTML 文档（含 Jsoup 解析）。没有 HTML 内容的正文只走 AST 缓存。
+ * 供消息列表在视口附近提前解析，拖拽经过时不再当场付这两遍成本。
+ */
+internal fun markdownHtmlCacheSizeForTest(): Int = MarkdownHtmlCache.sizeForTest()
+
+internal fun clearMarkdownHtmlCacheForTest() = MarkdownHtmlCache.clearForTest()
+
+internal fun prewarmMarkdownHtml(content: String) {
+    val parsed = MarkdownParseCache.getOrParse(content)
+    if (parsed.hasHtml) loadHtmlDocument(content, parsed)
 }
 
 // ---- Main composable ----
 
 @OptIn(FlowPreview::class)
 @Composable
-fun MarkdownNew(
+internal fun MarkdownNew(
     content: String,
     modifier: Modifier = Modifier,
     style: TextStyle = LocalTextStyle.current,
     onClickCitation: (String) -> Unit = {},
+    /** [MarkdownBlock] 已经解析好的同一条正文；给了就不再重复解析。 */
+    parsed: MarkdownParseResult? = null,
 ) {
     var document by remember {
-        mutableStateOf(buildHtmlDocument(content))
+        mutableStateOf(loadHtmlDocument(content, parsed))
     }
 
     val updatedContent by rememberUpdatedState(content)
@@ -211,7 +198,7 @@ fun MarkdownNew(
             // 与 MarkdownBlock 同理：流式时把高频的「Markdown → HTML」全量重写合并到
             // 80ms 一次，尾部值仍然会发射，只是最多晚 80ms 渲染。
             .sample(80)
-            .mapLatest { buildHtmlDocument(it) }
+            .mapLatest { loadHtmlDocument(it, null) }
             .catch { Log.e(TAG, "MarkdownNew: failed to generate markdown HTML", it) }
             .flowOn(Dispatchers.Default)
             .collect { document = it }
@@ -418,12 +405,14 @@ private fun HtmlParagraphContent(
     val textStyle = LocalTextStyle.current
     // Per-paragraph direction from the first strong directional character so an
     // Arabic paragraph renders RTL and an English one stays LTR in one message.
-    val textDirection = remember(element.outerHtml()) {
+    // Key on the Element itself (identity equality): outerHtml() 每次重组都把整段子树
+    // 序列化成字符串，长 HTML 卡片上这就是白白的 O(size) 分配。
+    val textDirection = remember(element) {
         resolveTextDirection(element.text())
     }
 
     val (annotatedString, inlineContents) = remember(
-        element.outerHtml(),
+        element,
         enableLatexRendering,
         colorScheme,
         density,
@@ -779,15 +768,15 @@ private fun HtmlInlineGroup(nodes: List<Node>, onClickCitation: (String) -> Unit
     val textStyle = LocalTextStyle.current
     val density = LocalDensity.current
 
-    val key = remember(nodes) { nodes.joinToString("") { if (it is Element) it.outerHtml() else it.toString() } }
+    // 节点实例本身就是稳定的 key（Jsoup 的 equals 是引用相等），不必把子树拼成字符串。
     // Per-block direction so RTL list items / table cells render right-aligned.
-    val textDirection = remember(key) {
+    val textDirection = remember(nodes) {
         resolveTextDirection(
             nodes.joinToString("") { if (it is Element) it.text() else it.toString() }
         )
     }
     val (annotatedString, inlineContents) = remember(
-        key,
+        nodes,
         enableLatexRendering,
         colorScheme,
         density,
@@ -867,7 +856,7 @@ private fun HtmlInlineAsComposable(node: Node, onClickCitation: (String) -> Unit
                     val density = LocalDensity.current
                     val enableLatexRendering = LocalSettings.current.displaySetting.enableLatexRendering
                     val (annotated, inlineContents) = remember(
-                        node.outerHtml(),
+                        node,
                         enableLatexRendering,
                         colorScheme,
                         density,

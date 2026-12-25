@@ -27,6 +27,17 @@ object TaskBoundary {
     const val NEW_TASK_MIN_CHARS = 15
     const val DIGEST_MAX_CHARS = 3000
 
+    /**
+     * 续跑轮次上限。omp 的 CONTINUATION_GUARD 保护「正在进行的任务」，代价是
+     * 「用户每轮只回一个数字」的长时间交互**永远不折叠**——实测一条跑团会话 79 轮
+     * 累积到 4.65M 字符 / 60 万 token，自动压缩又因阈值按标称窗口算而从未触发。
+     *
+     * 超过这个轮数后，折叠不再要求「新任务提示词」，只要求「上一答复已收尾」且
+     * 「上下文够大」：真值在状态卡/幕文件里，折叠安全，prompt cache 也不会因此变差
+     * （折叠后前缀反而稳定）。
+     */
+    const val CONTINUATION_FOLD_MAX_ROUNDS = 20
+
     /** 消息看起来是新任务（才允许折叠）？ */
     fun looksLikeNewTask(prompt: String): Boolean {
         val t = prompt.trim()
@@ -67,14 +78,21 @@ object TaskBoundary {
         newTaskPrompt: String,
         priorTokensEstimate: Int,
         minFoldTokens: Int = 4000,
+        /** 自最后一次「新任务提示词」以来的连续续跑轮数（含当前这条）。 */
+        continuationRounds: Int = 0,
     ): FoldDecision {
-        if (!looksLikeNewTask(newTaskPrompt)) {
+        val isNewTask = looksLikeNewTask(newTaskPrompt)
+        if (!isNewTask && continuationRounds < CONTINUATION_FOLD_MAX_ROUNDS) {
             return FoldDecision(false, "continuation-or-short")
         }
         if (priorUserPrompts.isEmpty()) return FoldDecision(false, "no-prior")
         if (!replyLooksFinished(lastReply)) return FoldDecision(false, "reply-not-finished")
         if (priorTokensEstimate < minFoldTokens) return FoldDecision(false, "context-too-small")
-        return FoldDecision(true, "new-task+finished+enough-context")
+        return FoldDecision(
+            true,
+            if (isNewTask) "new-task+finished+enough-context"
+            else "continuation-run-limit($continuationRounds)",
+        )
     }
 
     /**

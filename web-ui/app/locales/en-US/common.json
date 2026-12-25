@@ -55,6 +55,7 @@
     "theme_dark": "Dark",
     "theme_system": "System",
     "color_default": "Default",
+    "color_aero": "Aero",
     "color_claude": "Claude",
     "color_t3_chat": "T3 Chat",
     "color_mono": "Mono",
@@ -74,7 +75,8 @@
     "current": "Current",
     "switching": "Switching...",
     "no_assistants_by_tag": "No assistants match the selected tags",
-    "ssh_hosts": "SSH hosts"
+    "ssh_hosts": "SSH hosts",
+    "clear_web_session": "Clear web session"
   },
   "conversation_search": {
     "search_conversations": "Search conversations",
@@ -92,6 +94,15 @@
     "jump_to_message": "Jump to message {{index}} ({{role}})",
     "message_title": "Message {{index}} ({{role}})",
     "no_preview": "No preview available"
+  },
+  "conversation_find": {
+    "open": "Find in conversation",
+    "placeholder": "Find in conversation",
+    "count": "{{current}}/{{total}}",
+    "no_results": "No matches",
+    "next": "Next match",
+    "prev": "Previous match",
+    "close": "Close"
   },
   "workbench": {
     "preview": "Preview",
@@ -120,5 +131,30 @@
     "unlock": "Unlock",
     "unlocking": "Unlocking...",
     "unlock_failed": "Failed to unlock Web API access."
-  }
+  },
+  "display": {
+    "default_assistant": "Default assistant",
+    "unnamed_model": "Unnamed model"
+  },
+  "dialog": {
+    "close": "Close"
+  },
+  "sheet": {
+    "close": "Close"
+  },
+  "web_session_cleared": "Web session cleared",
+  "error_boundary": {
+    "unexpected": "An unexpected error occurred.",
+    "back_home": "Back to home",
+    "not_found": "The requested page could not be found."
+  },
+  "sidebar": {
+    "title": "Sidebar",
+    "description": "Displays the mobile sidebar.",
+    "toggle": "Toggle sidebar"
+  },
+  "typing_indicator": {
+    "label": "Typing"
+  },
+  "loading": "Loading"
 }

@@ -14,6 +14,7 @@ import androidx.activity.OnBackPressedCallback
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -50,7 +51,7 @@ class BrowserActivity : ComponentActivity() {
     private val canGoForward = mutableStateOf(false)
     private val currentUrl = mutableStateOf("about:blank")
     private val currentTitle = mutableStateOf("")
-    private val loadProgress = mutableStateOf(0)
+    private val loadProgress = mutableIntStateOf(0)
     private val searchEngineId = mutableStateOf(BrowserSearchEngines.DEFAULT.id)
     private val desktopMode = mutableStateOf(false)
     private var defaultUserAgent: String? = null

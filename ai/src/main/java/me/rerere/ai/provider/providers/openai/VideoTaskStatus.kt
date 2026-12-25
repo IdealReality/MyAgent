@@ -41,9 +41,11 @@ fun videoTaskState(status: String?): VideoTaskState = when (status?.trim()?.lowe
     "expire", "expired", "timeout", "timed out", "timed_out" -> VideoTaskState.EXPIRED
 
     // MiniMax classic Preparing/Queueing/Processing, H3 queued/running, Zhipu PROCESSING,
-    // SiliconFlow InQueue/InProgress, and the obvious generic words.
+    // SiliconFlow InQueue/InProgress, OpenAI/new-api queued/in_progress, and the obvious
+    // generic words.
     "queued", "queueing", "pending", "preparing", "running", "processing",
-    "inqueue", "inprogress", "created", "submitted", "waiting" -> VideoTaskState.RUNNING
+    "inqueue", "inprogress", "in_progress", "in-progress", "waiting",
+    "created", "submitted", "not_start", "not-start" -> VideoTaskState.RUNNING
 
     else -> VideoTaskState.UNKNOWN
 }

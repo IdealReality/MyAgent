@@ -33,6 +33,16 @@ import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Delete01
 import me.rerere.hugeicons.stroke.Lock
 import me.rerere.myagent.R
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.platform.LocalContext
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import me.rerere.myagent.data.ai.tools.local.forgetHostKey
+import me.rerere.myagent.data.ai.tools.local.knownHostsFile
+import me.rerere.myagent.data.ssh.KnownHostEntry
+import me.rerere.myagent.data.ssh.parseKnownHosts
 import me.rerere.myagent.data.secrets.AgentSecretsStore
 import me.rerere.myagent.ui.components.nav.BackButton
 import me.rerere.myagent.ui.components.ui.CardGroup
@@ -57,6 +67,22 @@ fun SettingSecretsPage() {
 
     var names by remember { mutableStateOf(secretsStore.list()) }
     var pendingDelete by remember { mutableStateOf<String?>(null) }
+
+    // SSH 主机密钥（known_hosts）从「SSH 主机」页并过来：两者都是「本机信任了谁」，
+    // 分开两处管理会让用户在删错地方之后才发现指纹还在。
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var knownHosts by remember { mutableStateOf<List<KnownHostEntry>>(emptyList()) }
+    var pendingForget by remember { mutableStateOf<KnownHostEntry?>(null) }
+
+    suspend fun reloadKnownHosts() {
+        knownHosts = withContext(Dispatchers.IO) {
+            val file = knownHostsFile(context)
+            if (file.exists()) parseKnownHosts(file.readText()) else emptyList()
+        }
+    }
+
+    LaunchedEffect(Unit) { reloadKnownHosts() }
 
     val deletedMessage = stringResource(R.string.setting_secrets_page_deleted)
 
@@ -123,6 +149,55 @@ fun SettingSecretsPage() {
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 8.dp),
+                    title = { Text(stringResource(R.string.setting_ssh_page_known_hosts)) },
+                ) {
+                    if (knownHosts.isEmpty()) {
+                        item(
+                            headlineContent = { Text(stringResource(R.string.setting_ssh_page_known_hosts_empty)) },
+                            supportingContent = { Text(stringResource(R.string.setting_ssh_page_known_hosts_empty_hint)) },
+                        )
+                    }
+                    knownHosts.forEach { entry ->
+                        item(
+                            leadingContent = {
+                                Icon(
+                                    imageVector = HugeIcons.Lock,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                )
+                            },
+                            headlineContent = { Text(entry.pattern) },
+                            supportingContent = { Text(entry.keyType) },
+                            trailingContent = {
+                                if (!entry.isHashed) {
+                                    IconButton(onClick = { pendingForget = entry }) {
+                                        Icon(
+                                            imageVector = HugeIcons.Delete01,
+                                            contentDescription = stringResource(R.string.setting_ssh_page_forget_key),
+                                            tint = MaterialTheme.colorScheme.error,
+                                        )
+                                    }
+                                }
+                            },
+                        )
+                    }
+                    item(
+                        headlineContent = {
+                            Text(
+                                text = stringResource(R.string.setting_ssh_page_secrets_note),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        },
+                    )
+                }
+            }
+
+            item {
+                CardGroup(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 8.dp),
                 ) {
                     item(
                         headlineContent = { Text(stringResource(R.string.setting_secrets_page_about_title)) },
@@ -133,6 +208,30 @@ fun SettingSecretsPage() {
                 }
             }
         }
+    }
+
+    pendingForget?.let { entry ->
+        AlertDialog(
+            onDismissRequest = { pendingForget = null },
+            title = { Text(stringResource(R.string.setting_ssh_page_forget_key_confirm_title)) },
+            text = { Text(stringResource(R.string.setting_ssh_page_forget_key_confirm_message, entry.pattern)) },
+            confirmButton = {
+                TextButton(onClick = {
+                    scope.launch { withContext(Dispatchers.IO) { forgetHostKey(context, entry.pattern) }; reloadKnownHosts() }
+                    pendingForget = null
+                }) {
+                    Text(
+                        text = stringResource(R.string.setting_ssh_page_forget_key),
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingForget = null }) {
+                    Text(stringResource(R.string.setting_ssh_page_cancel))
+                }
+            },
+        )
     }
 
     pendingDelete?.let { name ->

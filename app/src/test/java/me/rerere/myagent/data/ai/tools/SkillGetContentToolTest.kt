@@ -41,7 +41,6 @@ class SkillGetContentToolTest {
             contentMd = "# Instructions\nDo the thing.",
         )
         val tool = skillGetContentTool(
-            enabledSkills = setOf("zip-and-send", "agent-core"),
             allSkills = listOf(meta("zip-and-send"), meta("agent-core")),
             contentReader = { name -> if (name == "zip-and-send") content else null },
         )
@@ -53,7 +52,7 @@ class SkillGetContentToolTest {
         assertEquals("native", out["format"]!!.jsonPrimitive.content)
         assertEquals("manual", out["source_label"]!!.jsonPrimitive.content)
         assertEquals("# Instructions\nDo the thing.", out["content_md"]!!.jsonPrimitive.content)
-        assertTrue(out["enabled"]!!.jsonPrimitive.content.toBoolean())
+        assertTrue(out.containsKey("category"))
         assertNull(out["args_schema"])
         assertNull(out["error"])
     }
@@ -61,7 +60,6 @@ class SkillGetContentToolTest {
     @Test
     fun `not found - returns skill_not_found with available_skills`() {
         val tool = skillGetContentTool(
-            enabledSkills = setOf("agent-core"),
             allSkills = listOf(meta("agent-core"), meta("morning-briefing")),
             contentReader = { null },
         )
@@ -75,14 +73,13 @@ class SkillGetContentToolTest {
     }
 
     @Test
-    fun `disabled skill - content still returned with enabled false`() {
+    fun `content is returned with its category`() {
         val content = SkillContent(
             name = "morning-briefing",
             description = "Daily briefing",
             contentMd = "# Briefing",
         )
         val tool = skillGetContentTool(
-            enabledSkills = setOf("agent-core"), // morning-briefing NOT enabled
             allSkills = listOf(meta("agent-core"), meta("morning-briefing")),
             contentReader = { name -> if (name == "morning-briefing") content else null },
         )
@@ -90,7 +87,7 @@ class SkillGetContentToolTest {
         val out = Json.parseToJsonElement(exec(tool, """{"name":"morning-briefing"}""")).jsonObject
 
         assertEquals("# Briefing", out["content_md"]!!.jsonPrimitive.content)
-        assertFalse(out["enabled"]!!.jsonPrimitive.content.toBoolean())
+        assertEquals("general", out["category"]!!.jsonPrimitive.content)
     }
 
     @Test
@@ -105,7 +102,6 @@ class SkillGetContentToolTest {
             argsSchema = schema,
         )
         val tool = skillGetContentTool(
-            enabledSkills = setOf("zip-and-send"),
             allSkills = listOf(meta("zip-and-send")),
             contentReader = { content },
         )
@@ -122,7 +118,6 @@ class SkillGetContentToolTest {
     fun `args schema absent - key omitted not null`() {
         val content = SkillContent(name = "plain", description = "no schema", contentMd = "# x")
         val tool = skillGetContentTool(
-            enabledSkills = setOf("plain"),
             allSkills = listOf(meta("plain")),
             contentReader = { content },
         )
@@ -145,7 +140,6 @@ class SkillGetContentToolTest {
             metadata = mapOf("author" to "example-org", "version" to "1.0"),
         )
         val tool = skillGetContentTool(
-            enabledSkills = setOf("pdf-processing"),
             allSkills = listOf(meta("pdf-processing")),
             contentReader = { content },
         )
@@ -164,7 +158,6 @@ class SkillGetContentToolTest {
     fun `spec frontmatter fields - omitted when the skill declares none`() {
         val content = SkillContent(name = "plain", description = "no extras", contentMd = "# x")
         val tool = skillGetContentTool(
-            enabledSkills = setOf("plain"),
             allSkills = listOf(meta("plain")),
             contentReader = { content },
         )
@@ -179,7 +172,6 @@ class SkillGetContentToolTest {
     @Test
     fun `missing name arg - returns missing_required_arg`() {
         val tool = skillGetContentTool(
-            enabledSkills = emptySet(),
             allSkills = listOf(meta("agent-core")),
             contentReader = { null },
         )

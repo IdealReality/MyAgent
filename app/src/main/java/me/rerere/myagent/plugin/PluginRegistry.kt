@@ -252,7 +252,7 @@ class PluginRegistry(
 
     // ------------------------------------------------------------------ surface
 
-    suspend fun tools(): List<Tool> {
+    suspend fun tools(namespace: String? = null): List<Tool> {
         val snap = snapshot(force = false)
         // Names are globally unique across the surface: a plugin may not shadow a built-in
         // tool (the model would see one name and either definition could win), and two
@@ -270,14 +270,14 @@ class PluginRegistry(
                             "existing tool name; skipped on this surface",
                     )
                 } else {
-                    result += buildTool(plugin, spec)
+                    result += buildTool(plugin, spec, namespace)
                 }
             }
         }
         return result
     }
 
-    private fun buildTool(plugin: LoadedPlugin, spec: PluginToolSpec): Tool = Tool(
+    private fun buildTool(plugin: LoadedPlugin, spec: PluginToolSpec, namespace: String? = null): Tool = Tool(
         name = spec.name,
         description = "[plugin:${plugin.manifest.id}] ${spec.description}".trim(),
         parameters = {
@@ -288,7 +288,7 @@ class PluginRegistry(
         },
         needsApproval = { spec.needsApproval },
         execute = { args ->
-            val result = runtime.invoke(plugin.dir, plugin.manifest, spec.name, args.toString())
+            val result = runtime.invoke(plugin.dir, plugin.manifest, spec.name, args.toString(), namespace)
             if (result.ok) {
                 store.clearFailures(plugin.manifest.id)
                 buildParts(result)
@@ -560,7 +560,7 @@ class PluginRegistry(
      *  - 单插件 [HOOK_TIMEOUT_MS] 超时、合并结果截断 [MAX_HOOK_PROMPT_CHARS]；
      *  - 失败/超时只记日志：不重试、不自动禁用插件（那是工具失败才有的惩罚）。
      */
-    suspend fun runHooks(hook: String, argsJson: String = "{}"): String {
+    suspend fun runHooks(hook: String, argsJson: String = "{}", namespace: String? = null): String {
         val targets = snapshot.plugins.filter { plugin ->
             plugin.state.enabled && plugin.manifest.hooks?.functionFor(hook) != null
         }
@@ -572,7 +572,7 @@ class PluginRegistry(
             if (remaining <= 0) break
             val function = plugin.manifest.hooks?.functionFor(hook) ?: continue
             val result = withTimeoutOrNull(HOOK_TIMEOUT_MS) {
-                runtime.invokeHook(plugin.dir, plugin.manifest, function, argsJson)
+                runtime.invokeHook(plugin.dir, plugin.manifest, function, argsJson, namespace)
             }
             if (result == null) {
                 Log.w(TAG, "hook '$hook' of '${plugin.manifest.id}' timed out after ${HOOK_TIMEOUT_MS}ms")

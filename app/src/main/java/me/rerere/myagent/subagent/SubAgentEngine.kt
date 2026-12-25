@@ -290,6 +290,7 @@ class SubAgentEngine(
                 put("label", initialRun.label)
                 put("parent_assistant_id", parentAssistantId)
                 put("run_in_background", cleaned.runInBackground)
+                parentChatId?.let { put("conversation_id", it) }
             },
         )
         ledgerIds[runId] = ledgerId

@@ -46,7 +46,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -69,7 +68,6 @@ import me.rerere.myagent.Screen
 import me.rerere.myagent.data.datastore.Settings
 import me.rerere.myagent.data.datastore.findProvider
 import me.rerere.myagent.ui.components.ui.AutoAIIcon
-import me.rerere.myagent.ui.components.ui.AutoAIIconFill
 import me.rerere.myagent.ui.components.ui.ToggleSurface
 import me.rerere.myagent.ui.context.LocalNavController
 import me.rerere.myagent.ui.pages.setting.SearchAbilityTagLine
@@ -102,16 +100,12 @@ fun SearchPickerButton(
     ) {
         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             when {
-                builtIn -> Icon(
+                // 只用主题色描边图标：品牌图（AutoAIIconFill）里有一批是浅色/白色 logo，
+                // 透明底放在亮色主题下等于隐形，所以按钮态统一跟随 LocalContentColor。
+                serviceOn -> Icon(
                     imageVector = HugeIcons.AiSearch02,
                     contentDescription = stringResource(R.string.use_web_search),
                     modifier = Modifier.size(20.dp),
-                )
-                serviceOn && currentService != null -> AutoAIIconFill(
-                    name = currentService.displayName,
-                    modifier = Modifier.size(20.dp),
-                    color = Color.Transparent,
-                    iconPadding = 2.dp,
                 )
                 else -> Icon(
                     imageVector = HugeIcons.Search01,

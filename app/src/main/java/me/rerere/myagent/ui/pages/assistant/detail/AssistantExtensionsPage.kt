@@ -22,6 +22,7 @@ import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.res.stringResource
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import me.rerere.myagent.R
+import me.rerere.myagent.data.ai.tools.assistantPreferredSkillCategories
 import kotlinx.coroutines.launch
 import me.rerere.myagent.Screen
 import me.rerere.myagent.ui.components.ai.ExtensionEmptyState
@@ -195,14 +196,10 @@ fun AssistantExtensionsPage(id: String) {
                                 AssistantSkillsContent(
                                     modifier = Modifier.weight(1f),
                                     skills = skills,
-                                    groups = settings.skillGroups,
-                                    assistantId = assistant.id.toString(),
-                                    enabledSkills = assistant.enabledSkills,
-                                    onToggle = { name, checked ->
-                                        val newSkills = if (checked) assistant.enabledSkills + name
-                                        else assistant.enabledSkills - name
-                                        vm.update(assistant.copy(enabledSkills = newSkills))
-                                    },
+                                    pinnedCategories = assistantPreferredSkillCategories(
+                                        assistant,
+                                        settings.assistantTags,
+                                    ),
                                 )
                                 TextButton(
                                     onClick = { navController.navigate(Screen.Skills) },

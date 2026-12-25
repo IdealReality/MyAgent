@@ -27,6 +27,7 @@ import me.rerere.myagent.data.files.SkillManager
 import me.rerere.myagent.data.files.SkillMetadata
 import me.rerere.myagent.data.model.Assistant
 import me.rerere.myagent.data.model.Conversation
+import me.rerere.myagent.data.ai.tools.assistantPreferredSkillCategories
 import me.rerere.myagent.ui.components.ai.ExtensionEmptyState
 import me.rerere.myagent.ui.components.ai.LorebooksContent
 import me.rerere.myagent.ui.components.ai.ModeInjectionsContent
@@ -51,9 +52,7 @@ fun ExtensionSelector(
     var skills by remember { mutableStateOf<List<SkillMetadata>>(emptyList()) }
 
     LaunchedEffect(Unit) {
-        // 打开扩展面板时清理运行时被删除的技能（残留的 enabledSkills 引用），
-        // prune 顺带返回现存技能列表，避免重复读盘
-        skills = skillManager.pruneOrphanedEnabledSkills()
+        skills = skillManager.listSkills()
     }
 
     val useConversationInjections =
@@ -202,17 +201,7 @@ fun ExtensionSelector(
                     if (skills.isNotEmpty()) {
                         AssistantSkillsContent(
                             skills = skills,
-                            groups = settings.skillGroups,
-                            assistantId = assistant.id.toString(),
-                            enabledSkills = assistant.enabledSkills,
-                            onToggle = { name, checked ->
-                                val newSkills = if (checked) {
-                                    assistant.enabledSkills + name
-                                } else {
-                                    assistant.enabledSkills - name
-                                }
-                                onUpdate(assistant.copy(enabledSkills = newSkills))
-                            },
+                            pinnedCategories = assistantPreferredSkillCategories(assistant, settings.assistantTags),
                             onManage = onNavigateToSkills,
                         )
                     } else {

@@ -48,6 +48,8 @@ class ChatToolFactory(
         // create/edit/delete 三操作）。P2：memory_recall / memory_guide / memory_write
         // 三工具（挂 AssistantMemoryEngine，四层 BM25 检索）。
         addAll(buildMemoryV1Tools(assistant))
+        // 向量工具已并入 [LocalToolOption.VectorIndex] 分组，由下面的 surface 解析统一产出：
+        // 逐工具 opt-out、渐进目录、cron/workflow 各调用点不再各写一遍。
         if (shouldUseExternalWebSearch(assistant, model)) {
             addAll(createSearchTools(settings))
         }
@@ -57,19 +59,18 @@ class ChatToolFactory(
         }
         addAll(createWorkspaceToolsIfReady(assistant.workspaceId?.toString(), workspaceCwd))
         addAll(createVmToolsIfAny(assistant.workspaceId?.toString()))
-        val effectiveSkills = me.rerere.myagent.data.datastore.SkillGroupRules.effectiveEnabledSkills(
-            enabledSkills = assistant.enabledSkills,
-            groups = settings.skillGroups,
-            assistantId = assistant.id.toString(),
-        )
-        if (effectiveSkills.isNotEmpty()) {
-            addAll(
-                createSkillTools(
-                    enabledSkills = effectiveSkills,
-                    allSkills = skillManager.listSkills(),
-                )
+        // Progressive skill surface: every skill on disk is callable, no per-assistant
+        // enable set. The assistant's tags only decide which categories are pinned into the
+        // per-turn index; everything else is one `skill_search` away.
+        addAll(
+            createSkillTools(
+                allSkills = skillManager.listSkills(),
+                skillManager = skillManager,
+                preferredCategories = assistantPreferredSkillCategories(assistant, settings.assistantTags),
+                skillWriter = { name, path, content -> skillManager.writeSkillFile(name, path, content) },
+                categoryWriter = { name, category -> skillManager.setSkillCategory(name, category) },
             )
-        }
+        )
 
         val mcpTools = validateMcpServerNames()
         mcpTools.forEach { (serverId, serverName, tool) ->
@@ -104,11 +105,27 @@ class ChatToolFactory(
     /** 记忆引擎 v1（P2）：enableMemory 时注册 memory_recall / memory_guide / memory_write。 */
     private fun buildMemoryV1Tools(assistant: Assistant): List<Tool> =
         if (assistant.enableMemory) {
-            me.rerere.myagent.data.memory.MemoryToolsV1.build(
-                json = json,
-                engine = memoryEngine,
-                assistant = assistant,
-            )
+            buildList {
+                addAll(
+                    me.rerere.myagent.data.memory.MemoryToolsV1.build(
+                        json = json,
+                        engine = memoryEngine,
+                        assistant = assistant,
+                    )
+                )
+                // 技能笔记：cron/workflow/subagent 也走这条工厂，升级接缝同样接到 SkillManager。
+                add(
+                    me.rerere.myagent.data.memory.SkillNoteTools.build(
+                        engine = memoryEngine,
+                        assistant = assistant,
+                        promoteToSkill = { name, content ->
+                            runCatching { skillManager.saveSkill(name, content) }
+                                .mapCatching { it ?: error("saveSkill returned null for '$name'") }
+                                .map { name }
+                        },
+                    )
+                )
+            }
         } else {
             emptyList()
         }

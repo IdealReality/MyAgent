@@ -133,10 +133,12 @@ import me.rerere.myagent.ui.pages.setting.SettingPage
 import me.rerere.myagent.ui.pages.setting.SettingProviderDetailPage
 import me.rerere.myagent.ui.pages.setting.SettingProviderPage
 import me.rerere.myagent.ui.pages.setting.SettingSearchDetailPage
+import me.rerere.myagent.ui.pages.setting.embedding.SettingEmbeddingPage
 import me.rerere.myagent.ui.pages.setting.SettingSearchPage
 import me.rerere.myagent.ui.pages.setting.SettingsSearchPage
 import me.rerere.myagent.ui.pages.setting.SettingSpeechPage
 import me.rerere.myagent.ui.pages.setting.SettingSubAgentsPage
+import me.rerere.myagent.ui.pages.setting.agentruns.AgentRunsPage
 // P2-32 ssh hosts page
 import me.rerere.myagent.ui.pages.setting.SettingSshPage
 import me.rerere.myagent.ui.pages.setting.SshTerminalPage
@@ -359,6 +361,18 @@ class RouteActivity : ComponentActivity() {
             }
         }
 
+        // 行为记忆（UI 侧）：记录「进过哪个页面」。同一页面 10 分钟内只记一次（记录器内节流），
+        // 写共用 scope，所以任何开启记忆的助手都能回忆「用户最近在翻哪些页面」。
+        val behaviorRecorder = koinInject<me.rerere.myagent.data.behavior.BehaviorRecorder>()
+        LaunchedEffect(backStack.lastOrNull()) {
+            backStack.lastOrNull()?.let { screen ->
+                // R8 会把嵌套类的 simpleName 变成 "Screen$Chat"；剥掉外层前缀，
+                // 让同一种页面在纯包/调试包下用同一个键。
+                val name = (screen::class.simpleName ?: "Screen").substringAfterLast('$')
+                behaviorRecorder.recordPageVisit(name)
+            }
+        }
+
         // First-run guide. The stock app opens into an empty chat with no model, no tools and
         // no permissions — the usual "installed it, now what?" dead end. If the user has not
         // seen this guide and still has no usable model, push the checklist on top of the
@@ -553,6 +567,10 @@ class RouteActivity : ComponentActivity() {
                                 SettingAboutPage()
                             }
 
+                            entry<Screen.SettingEmbedding> {
+                                SettingEmbeddingPage()
+                            }
+
                             entry<Screen.SettingSearch> {
                                 SettingSearchPage()
                             }
@@ -572,6 +590,10 @@ class RouteActivity : ComponentActivity() {
 
                             entry<Screen.SettingSubAgents> {
                                 SettingSubAgentsPage()
+                            }
+
+                            entry<Screen.SettingAgentRuns> {
+                                AgentRunsPage()
                             }
 
                             entry<Screen.SettingSsh> {
@@ -879,6 +901,9 @@ sealed interface Screen : NavKey {
     data object SettingAbout : Screen
 
     @Serializable
+    data object SettingEmbedding : Screen
+
+    @Serializable
     data object SettingSearch : Screen
 
     @Serializable
@@ -892,6 +917,9 @@ sealed interface Screen : NavKey {
 
     @Serializable
     data object SettingSubAgents : Screen
+
+    @Serializable
+    data object SettingAgentRuns : Screen
 
     @Serializable
     data object SettingSsh : Screen

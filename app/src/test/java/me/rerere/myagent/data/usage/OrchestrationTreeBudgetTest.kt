@@ -118,4 +118,35 @@ class OrchestrationTreeBudgetTest {
 
         assertEquals(60L, tree.remaining)
     }
+
+    @Test
+    fun `tree exposes floored percent and near-limit flag at eighty percent`() {
+        val tree = OrchestrationTreeFactory.build(
+            runs = listOf(run("a")),
+            records = listOf(row("domain-a", input = 800)),
+            budgetOfConversation = { 1_000L },
+        ).single()
+
+        assertEquals(80, tree.budgetPercentUsed)
+        assertTrue(tree.budgetNearLimit)
+        assertFalse(tree.budgetExceeded)
+    }
+
+    @Test
+    fun `tree does not warn at seventy-nine percent or once exceeded`() {
+        val under = OrchestrationTreeFactory.build(
+            runs = listOf(run("a")),
+            records = listOf(row("domain-a", input = 790)),
+            budgetOfConversation = { 1_000L },
+        ).single()
+        assertFalse(under.budgetNearLimit)
+
+        val over = OrchestrationTreeFactory.build(
+            runs = listOf(run("a")),
+            records = listOf(row("domain-a", input = 1_000)),
+            budgetOfConversation = { 1_000L },
+        ).single()
+        assertTrue(over.budgetExceeded)
+        assertFalse(over.budgetNearLimit)
+    }
 }

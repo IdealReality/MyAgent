@@ -35,7 +35,6 @@ class AgentDefinitionDraftTest {
         localTools: List<LocalToolOption>? = null,
         disabledLocalTools: Set<String>? = null,
         mcpServers: Set<String>? = null,
-        skills: Set<String>? = null,
     ): AgentDefinition = AgentDefinition(
         id = id,
         name = name,
@@ -43,7 +42,6 @@ class AgentDefinitionDraftTest {
         localTools = localTools,
         disabledLocalTools = disabledLocalTools,
         mcpServers = mcpServers,
-        skills = skills,
     )
 
     // ---- inherit vs own ------------------------------------------------------------------
@@ -56,7 +54,6 @@ class AgentDefinitionDraftTest {
         assertFalse(draft.ownsLocalTools)
         assertFalse(draft.ownsDisabledTools)
         assertFalse(draft.ownsMcpServers)
-        assertFalse(draft.ownsSkills)
         assertFalse(draft.namespaceOn)
         assertNull(draft.toDefinition().localTools)
         assertNull(draft.toDefinition().slug)
@@ -68,20 +65,17 @@ class AgentDefinitionDraftTest {
             localTools = emptyList(),
             disabledLocalTools = emptySet(),
             mcpServers = emptySet(),
-            skills = emptySet(),
         )
         val draft = AgentDefinitionDraft.of(row)
 
         assertTrue(draft.ownsLocalTools)
         assertTrue(draft.ownsDisabledTools)
         assertTrue(draft.ownsMcpServers)
-        assertTrue(draft.ownsSkills)
 
         val stored = draft.toDefinition()
         assertEquals(emptyList<LocalToolOption>(), stored.localTools)
         assertEquals(emptySet<String>(), stored.disabledLocalTools)
         assertEquals(emptySet<String>(), stored.mcpServers)
-        assertEquals(emptySet<String>(), stored.skills)
     }
 
     @Test
@@ -136,13 +130,9 @@ class AgentDefinitionDraftTest {
             .ownMcpServers()
             .toggleMcpServer("mcp-b", true)
             .toggleMcpServer("mcp-a", true)
-            .ownSkills()
-            .toggleSkill("zzz", true)
-            .toggleSkill("aaa", true)
 
         assertEquals(setOf("read_sensor", "get_battery_status"), draft.disabledLocalTools)
         assertEquals(setOf("mcp-a", "mcp-b"), draft.mcpServers)
-        assertEquals(setOf("aaa", "zzz"), draft.skills)
     }
 
     // ---- namespace -----------------------------------------------------------------------
@@ -268,7 +258,6 @@ class AgentDefinitionDraftTest {
             localTools = listOf(LocalToolOption.Battery, LocalToolOption.Workflows),
             disabledLocalTools = setOf("read_sensor"),
             mcpServers = setOf("mcp-a"),
-            skills = setOf("skill-a"),
         )
 
         val again = AgentDefinitionDraft.of(row).toDefinition()
@@ -318,7 +307,6 @@ class AgentDefinitionDraftTest {
         val row = definition(
             slug = "researcher",
             localTools = listOf(LocalToolOption.Battery),
-            skills = setOf("a", "b"),
         )
         assertEquals(row.surfaceSummary(), AgentDefinitionDraft.of(row).surfaceSummary())
     }

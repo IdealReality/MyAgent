@@ -108,6 +108,20 @@ killed the run.
   behind an idempotency whitelist.
 - **Orchestration keep-alive** — a sub-agent run holds a **foreground service** for its whole
   lifetime, so a long fan-out is not killed when the app is backgrounded.
+- **Runs & attention** — one read-only page over the cross-pillar `agent_runs` ledger (cron,
+  workflows, sub-agents, Telegram, external automation), with failures, approvals pending and
+  interrupted runs listed before anything else. A live sub-agent can be stopped there, and a
+  scheduled job can be taken out of the schedule; stale failures leave the attention section
+  after 7 days, while a run waiting for an answer stays until the reply arrives.
+- **Recovery notes reach the model** — a run the process killed is flagged `process_lost`
+  *and* carries a note delivered into its conversation's next request: verify what actually
+  landed before repeating an external action.
+- **Parked questions** — `ask_user` in a context with no interactive surface (a scheduled job)
+  no longer fails: the question stays in the conversation and the run is recorded as
+  `awaiting_answer`; the user's reply closes it.
+- **Chat grants bind the call** — "Allow for this chat" is keyed by tool **and a fingerprint of
+  the arguments**, so approving one write does not authorize a different one. Both in-app and
+  MCP tools follow this.
 
 **Where it lives**
 
@@ -117,6 +131,7 @@ killed the run.
 | Model-initiated compaction | Assistant → **Basic Settings** → **Advanced / experimental** → *Model-initiated context compaction* (`compact_context`) |
 | Execution retry | Built in (idempotency whitelist in `ToolExecutionRetryPolicy`) |
 | Keep-alive | Automatic during a dispatch tree |
+| Runs & attention | Settings → **Runs & attention** |
 
 ---
 

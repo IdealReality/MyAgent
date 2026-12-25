@@ -222,17 +222,22 @@ class MediaPlaybackService : Service() {
         var resolvedArtist = artist
         var resolvedAlbum = album
         if (resolvedTitle == null || resolvedArtist == null || resolvedAlbum == null) {
+            // MediaMetadataRetriever only became AutoCloseable in API 29 (minSdk is 26), so
+            // Kotlin's use{} would call a close() that does not exist there.
+            val retriever = MediaMetadataRetriever()
             try {
-                MediaMetadataRetriever().use { retriever ->
-                    retriever.setDataSource(source)
-                    if (resolvedTitle == null)
-                        resolvedTitle = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE)
-                    if (resolvedArtist == null)
-                        resolvedArtist = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST)
-                    if (resolvedAlbum == null)
-                        resolvedAlbum = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUM)
-                }
-            } catch (t: Throwable) { Log.d(TAG, "metadata extraction failed (best-effort)", t) }
+                retriever.setDataSource(source)
+                if (resolvedTitle == null)
+                    resolvedTitle = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE)
+                if (resolvedArtist == null)
+                    resolvedArtist = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST)
+                if (resolvedAlbum == null)
+                    resolvedAlbum = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUM)
+            } catch (t: Throwable) {
+                Log.d(TAG, "metadata extraction failed (best-effort)", t)
+            } finally {
+                runCatching { retriever.release() }
+            }
         }
 
         currentTitle = resolvedTitle

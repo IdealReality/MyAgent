@@ -7,6 +7,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -14,6 +15,7 @@ import me.rerere.myagent.data.datastore.SettingsStore
 import me.rerere.myagent.data.datastore.getCurrentAssistant
 import me.rerere.myagent.data.model.Conversation
 import me.rerere.myagent.data.repository.ConversationRepository
+import me.rerere.myagent.service.ChatService
 import kotlin.uuid.Uuid
 
 private const val TAG = "HistoryVM"
@@ -21,6 +23,7 @@ private const val TAG = "HistoryVM"
 class HistoryVM(
     private val conversationRepo: ConversationRepository,
     private val settingsStore: SettingsStore,
+    private val chatService: ChatService,
 ) : ViewModel() {
     val assistant = settingsStore.settingsFlow
         .map { it.getCurrentAssistant() }
@@ -32,16 +35,24 @@ class HistoryVM(
         Log.e(TAG, "Error: ${it.message}")
     }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
-    fun deleteConversation(conversation: Conversation) {
+    /**
+     * 移植自 rikkahub upstream 3733bac8f：删除走 ChatService 批量路径，
+     * 带墓碑 + 停生成 + 丢 session，防止进行中的保存把删掉的会话写回；
+     * 节点收藏由 ConversationRepository.deleteConversation 在同一事务里清掉。
+     */
+    fun deleteConversations(conversationIds: Collection<Uuid>) {
         viewModelScope.launch {
-            conversationRepo.deleteConversation(conversation)
+            chatService.deleteConversations(conversationIds)
         }
     }
 
     fun deleteAllConversations() {
         val assistant = assistant.value ?: return
         viewModelScope.launch {
-            conversationRepo.deleteConversationOfAssistant(assistant.id)
+            val ids = conversationRepo.getConversationsOfAssistant(assistant.id)
+                .first()
+                .map { it.id }
+            chatService.deleteConversations(ids)
         }
     }
 
@@ -53,14 +64,4 @@ class HistoryVM(
 
     fun getPinnedConversations(): Flow<List<Conversation>> =
         conversationRepo.getPinnedConversations()
-
-    fun restoreConversation(conversation: Conversation) {
-        viewModelScope.launch {
-            conversationRepo.insertConversation(conversation)
-        }
-    }
-
-    suspend fun getFullConversation(conversationId: Uuid): Conversation? {
-        return conversationRepo.getConversationById(conversationId)
-    }
 }

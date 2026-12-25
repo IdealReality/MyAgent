@@ -741,6 +741,7 @@ class TelegramBotService : Service() {
             metadata = buildJsonObject {
                 put("chat_id", m.chatId.toString())
                 put("conversation_created", wasCreated)
+                put("conversation_id", convId.toString())
             },
         )
 
@@ -2184,11 +2185,8 @@ class TelegramBotService : Service() {
 
         fun start(context: Context) {
             val intent = Intent(context, TelegramBotService::class.java)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
-            }
+            // startForegroundService exists since API 26 (== minSdk).
+            context.startForegroundService(intent)
         }
 
         fun stop(context: Context) {

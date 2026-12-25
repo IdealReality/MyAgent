@@ -52,10 +52,14 @@ object ToolOutputPool {
      */
     fun smartPreview(fullText: String, headChars: Int, tailChars: Int, kind: Kind? = null): String {
         val k = kind ?: detectKind(fullText)
-        val budget = (headChars + tailChars).coerceAtLeast(200)
+        // Head and tail budgets are handed through as-is. Collapsing them into one total and
+        // re-splitting 60/40 inside linePreview discarded the ratio the caller asked for: the
+        // agent path happens to pass 60/40 so it looked identical, but every other caller (the
+        // memory engine passes 500/300) was silently re-weighted to 480/320, and any future
+        // caller asking for a 50/50 text/log split would have had it overridden too.
         return when (k) {
             Kind.TEXT -> charPreview(fullText, headChars, tailChars)
-            else -> linePreview(fullText, budget, k)
+            else -> linePreview(fullText, headChars, tailChars, k)
         }
     }
 
@@ -67,7 +71,7 @@ object ToolOutputPool {
         return "$head\n…（中间省略 $elided 字符，全文见 handle）…\n$tail"
     }
 
-    private fun linePreview(text: String, budgetChars: Int, kind: Kind): String {
+    private fun linePreview(text: String, headBudgetChars: Int, tailBudgetChars: Int, kind: Kind): String {
         val lines = text.lines()
         val maxLine = when (kind) {
             Kind.SEARCH -> 300
@@ -80,10 +84,9 @@ object ToolOutputPool {
         fun clip(line: String): String = if (line.length > maxLine) line.take(maxLine) + "…" else line
         val clipped = lines.map { clip(it) }
         val total = clipped.sumOf { it.length + 1 }
-        if (total <= budgetChars) return clipped.joinToString("\n")
-        // 头 60% 尾 40%（行级）
-        var headBudget = budgetChars * 6 / 10
-        var tailBudget = budgetChars - headBudget
+        if (total <= headBudgetChars + tailBudgetChars) return clipped.joinToString("\n")
+        var headBudget = headBudgetChars
+        var tailBudget = tailBudgetChars
         val headLines = ArrayList<String>()
         for (l in clipped) {
             if (headBudget - l.length < 0) break

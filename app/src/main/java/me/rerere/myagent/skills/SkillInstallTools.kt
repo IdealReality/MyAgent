@@ -1,7 +1,5 @@
 package me.rerere.myagent.skills
 
-import android.util.Log
-import kotlinx.coroutines.flow.first
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
@@ -11,112 +9,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import me.rerere.ai.core.InputSchema
 import me.rerere.ai.core.Tool
 import me.rerere.ai.ui.UIMessagePart
-import me.rerere.myagent.data.datastore.SettingsStore
-import me.rerere.myagent.data.datastore.getCurrentAssistant
 import me.rerere.myagent.data.files.SkillManager
-
-private const val TAG = "SkillInstallTools"
-
-/**
- * Phase 16 audit fix — outcome of the auto-enable step that rides along with a successful
- * `skill_install_from_*` call. Decoupled from the DataStore write so it can be unit-tested
- * against a plain in-memory `Set<String>` without an Android Context.
- *
- * @property autoEnabled true when the skill is enabled for the calling assistant after the
- * install (either freshly enabled, or already-enabled and left alone).
- * @property updatedEnabledSkills the new enabled-skills set to persist, or null when no
- * persistence is needed (already enabled, or preserved-disabled).
- */
-data class AutoEnableOutcome(
-    val autoEnabled: Boolean,
-    val detail: String,
-    val updatedEnabledSkills: Set<String>?,
-)
-
-/**
- * Decide what the auto-enable step should do, given the calling assistant's current
- * [enabledSkills] set, the freshly-installed [skillName], and whether that skill
- * [existedBefore] the install wrote to disk.
- *
- *  - Already enabled → no-op, stays enabled (idempotent re-install).
- *  - New skill (did not exist before) → leave it disabled (D5): installing is allowed,
- *    turning it on is the user's call in Settings > Assistants > Skills.
- *  - Existed before but not enabled → the user previously disabled it; respect that and
- *    leave it disabled.
- */
-fun decideAutoEnable(
-    enabledSkills: Set<String>,
-    skillName: String,
-    existedBefore: Boolean,
-): AutoEnableOutcome = when {
-    skillName in enabledSkills -> AutoEnableOutcome(
-        autoEnabled = true,
-        detail = "Skill is already enabled for the active assistant and ready to use.",
-        updatedEnabledSkills = null,
-    )
-
-    existedBefore -> AutoEnableOutcome(
-        autoEnabled = false,
-        detail = "Skill content was updated but it remains disabled (you previously disabled it). " +
-            "Re-enable in Settings > Assistants > Skills before calling use_skill.",
-        updatedEnabledSkills = null,
-    )
-
-    else -> AutoEnableOutcome(
-        autoEnabled = false,
-        detail = "Skill installed but left disabled. Enable it in Settings > Assistants > " +
-            "Skills before calling use_skill.",
-        updatedEnabledSkills = null,
-    )
-}
-
-/**
- * Run the auto-enable side effect for a freshly-installed [skillName]: resolve the calling
- * assistant, decide via [decideAutoEnable], and persist the updated enabled-skills set when
- * needed. Returns the outcome so the install tool can surface it in the response envelope.
- *
- * A DataStore write failure (or any other unexpected error) is caught and reported as
- * `autoEnabled = false` with a recovery hint — the install itself already succeeded, so we
- * never fail the whole tool call over the auto-enable step.
- */
-private suspend fun applyAutoEnable(
-    settingsStore: SettingsStore,
-    skillName: String,
-    existedBeforeInstall: Boolean,
-): AutoEnableOutcome {
-    return try {
-        val settings = settingsStore.settingsFlow.first()
-        val assistant = settings.getCurrentAssistant()
-        val outcome = decideAutoEnable(assistant.enabledSkills, skillName, existedBeforeInstall)
-        val newSet = outcome.updatedEnabledSkills
-        if (newSet != null) {
-            settingsStore.update { current ->
-                current.copy(
-                    assistants = current.assistants.map { a ->
-                        if (a.id == assistant.id) a.copy(enabledSkills = newSet) else a
-                    }
-                )
-            }
-        }
-        outcome
-    } catch (t: Throwable) {
-        Log.w(TAG, "applyAutoEnable: failed to auto-enable '$skillName'", t)
-        AutoEnableOutcome(
-            autoEnabled = false,
-            detail = "Skill installed but could not be auto-enabled. Toggle it on in " +
-                "Settings > Assistants > Skills before calling use_skill.",
-            updatedEnabledSkills = null,
-        )
-    }
-}
-
-/**
- * Snapshot of every skill name on disk. Captured *before* the import writes, so the install
- * tool can tell a brand-new skill apart from a re-install of an existing (possibly disabled)
- * one — the importer itself doesn't surface that distinction.
- */
-private fun existingSkillNames(skillManager: SkillManager): Set<String> =
-    runCatching { skillManager.listSkills().map { it.name }.toSet() }.getOrDefault(emptySet())
 
 /**
  * Phase 16 — `skill_install_from_url` LLM tool.
@@ -125,14 +18,12 @@ private fun existingSkillNames(skillManager: SkillManager): Set<String> =
  * along with the assistant's full tool surface — the user must consent every single time
  * because the source URL is whatever the LLM said it was.
  *
- * Newly-installed skills are auto-enabled for the calling assistant so `use_skill` works on
- * the next turn without a manual toggle (Phase 16 audit fix). A re-install of a skill the
- * user previously disabled is left disabled — see `auto_enabled` / `auto_enabled_detail` in
- * the response.
+ * There is no enable step: the progressive skill surface makes every installed skill callable
+ * through `skill_search` / `use_skill` immediately, so an install is complete when the file is
+ * on disk.
  */
 fun skillInstallFromUrlTool(
     importer: SkillUrlImporter,
-    settingsStore: SettingsStore,
     skillManager: SkillManager,
 ): Tool = Tool(
     name = "skill_install_from_url",
@@ -140,9 +31,9 @@ fun skillInstallFromUrlTool(
         Download and install a skill from a URL. Accepts native (My Agent markdown +
         frontmatter), openclaw markdown, or Hermes JSON formats. Tool names are best-effort
         transcoded to My Agent equivalents. The user reviews and approves the URL + final
-        skill name before save. Newly-installed skills are auto-enabled for the calling
-        assistant unless they previously existed and were disabled. Returns
-        { ok, name, format, source_url, auto_enabled, auto_enabled_detail } on success.
+        skill name before save. The installed skill is immediately usable via skill_search /
+        use_skill — no enabling step. Returns
+        { ok, name, format, source_url, category } on success.
     """.trimIndent().replace("\n", " "),
     parameters = {
         InputSchema.Obj(
@@ -164,20 +55,29 @@ fun skillInstallFromUrlTool(
         val url = json.jsonObject["url"]?.jsonPrimitive?.contentOrNull
             ?: return@Tool err("missing_url", "url is required")
         val override = json.jsonObject["name"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
-        val namesBeforeInstall = existingSkillNames(skillManager)
+        // Bundled names are app-owned (see systemSkillWriteRefusal in AssistantConfigTools).
+        // An install may still overwrite one — the user approves this specific URL — but the
+        // result must say so instead of pretending a shipped skill was updated in place.
+        val systemSkills = skillManager.bundledSkillNames()
         when (val r = importer.importFromUrl(url, override)) {
             is SkillUrlImporter.Result.Err -> err(r.code, r.detail)
             is SkillUrlImporter.Result.Ok -> {
-                val existedBefore = r.metadata.name in namesBeforeInstall
-                val outcome = applyAutoEnable(settingsStore, r.metadata.name, existedBefore)
                 val payload = buildJsonObject {
                     put("ok", true)
                     put("name", r.metadata.name)
                     put("description", r.metadata.description)
                     put("format", r.format.name.lowercase())
                     put("source_url", url)
-                    put("auto_enabled", outcome.autoEnabled)
-                    put("auto_enabled_detail", outcome.detail)
+                    put("category", r.metadata.category)
+                    put("detail", "Installed and immediately callable via use_skill.")
+                    if (r.metadata.name in systemSkills) {
+                        put(
+                            "warning",
+                            "overwrote_system_skill: '${r.metadata.name}' ships with the app and is " +
+                                "refreshed on update. Restore it from the Featured skills page " +
+                                "(Extensions > Skills > catalog) if the bundled version is wanted.",
+                        )
+                    }
                 }
                 listOf(UIMessagePart.Text(payload.toString()))
             }
@@ -197,11 +97,10 @@ fun skillInstallFromUrlTool(
  *
  * Same approval gate as `skill_install_from_url` — every install is reviewed individually
  * (NO_ALWAYS_ALLOW). Same format detect + tool-name transcode + persistence as the URL path,
- * and the same auto-enable behavior (Phase 16 audit fix).
+ * and the same "installed = usable" semantics.
  */
 fun skillInstallFromTextTool(
     importer: SkillUrlImporter,
-    settingsStore: SettingsStore,
     skillManager: SkillManager,
 ): Tool = Tool(
     name = "skill_install_from_text",
@@ -210,9 +109,8 @@ fun skillInstallFromTextTool(
         useful when the source is behind auth and was fetched via ssh_exec /
         an MCP tool. Accepts the same three formats as skill_install_from_url (native /
         openclaw / Hermes). The user reviews + approves the source label + skill name.
-        Newly-installed skills are auto-enabled for the calling assistant unless they
-        previously existed and were disabled. Returns
-        { ok, name, format, source_label, auto_enabled, auto_enabled_detail } on success.
+        The installed skill is immediately usable via skill_search / use_skill.
+        Returns { ok, name, format, source_label, category } on success.
     """.trimIndent().replace("\n", " "),
     parameters = {
         InputSchema.Obj(
@@ -239,20 +137,26 @@ fun skillInstallFromTextTool(
             ?: return@Tool err("missing_content", "content is required")
         val sourceLabel = json.jsonObject["source_label"]?.jsonPrimitive?.contentOrNull
         val override = json.jsonObject["name"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
-        val namesBeforeInstall = existingSkillNames(skillManager)
+        val systemSkills = skillManager.bundledSkillNames()
         when (val r = importer.importFromText(content, sourceLabel, override)) {
             is SkillUrlImporter.Result.Err -> err(r.code, r.detail)
             is SkillUrlImporter.Result.Ok -> {
-                val existedBefore = r.metadata.name in namesBeforeInstall
-                val outcome = applyAutoEnable(settingsStore, r.metadata.name, existedBefore)
                 val payload = buildJsonObject {
                     put("ok", true)
                     put("name", r.metadata.name)
                     put("description", r.metadata.description)
                     put("format", r.format.name.lowercase())
                     put("source_label", JsonPrimitive(sourceLabel ?: "imported"))
-                    put("auto_enabled", outcome.autoEnabled)
-                    put("auto_enabled_detail", outcome.detail)
+                    put("category", r.metadata.category)
+                    put("detail", "Installed and immediately callable via use_skill.")
+                    if (r.metadata.name in systemSkills) {
+                        put(
+                            "warning",
+                            "overwrote_system_skill: '${r.metadata.name}' ships with the app and is " +
+                                "refreshed on update. Restore it from the Featured skills page " +
+                                "(Extensions > Skills > catalog) if the bundled version is wanted.",
+                        )
+                    }
                 }
                 listOf(UIMessagePart.Text(payload.toString()))
             }

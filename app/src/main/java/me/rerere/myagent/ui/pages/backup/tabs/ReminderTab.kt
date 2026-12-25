@@ -8,6 +8,12 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
@@ -95,6 +101,37 @@ fun ReminderTab(vm: BackupVM) {
                     },
                 )
             }
+        }
+
+        // Encryption passphrase for exported archives (see BackupArchiveCrypto).
+        val passwordDraft = remember { mutableStateOf(settings.backupPassword) }
+        LaunchedEffect(settings.backupPassword) { passwordDraft.value = settings.backupPassword }
+        CardGroup(modifier = Modifier.fillMaxWidth()) {
+            item(
+                headlineContent = { Text(stringResource(R.string.backup_page_encryption_title)) },
+                supportingContent = { Text(stringResource(R.string.backup_page_encryption_desc)) },
+            )
+            item(
+                headlineContent = { Text(stringResource(R.string.backup_page_encryption_password)) },
+                supportingContent = {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        OutlinedTextField(
+                            value = passwordDraft.value,
+                            onValueChange = { passwordDraft.value = it },
+                            singleLine = true,
+                            visualTransformation = PasswordVisualTransformation(),
+                            placeholder = { Text(stringResource(R.string.backup_page_encryption_hint)) },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        TextButton(
+                            onClick = { vm.updateSettings(settings.copy(backupPassword = passwordDraft.value)) },
+                            enabled = passwordDraft.value != settings.backupPassword,
+                        ) {
+                            Text(stringResource(R.string.backup_page_encryption_save))
+                        }
+                    }
+                },
+            )
         }
     }
 }

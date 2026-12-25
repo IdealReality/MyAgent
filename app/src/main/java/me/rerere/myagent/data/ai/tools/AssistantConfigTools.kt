@@ -66,7 +66,7 @@ object AssistantConfigTools {
         put("id", a.id.toString())
         put("name", a.name)
         put("system_prompt", a.systemPrompt)
-        putJsonArray("enabled_skills") { addStrings(a.enabledSkills.sorted()) }
+        put("skills_note", "Every installed skill is callable via skill_search/use_skill; there is no enable switch.")
         putJsonArray("mode_injection_ids") { addStrings(a.modeInjectionIds.map { it.toString() }) }
         putJsonArray("lorebook_ids") { addStrings(a.lorebookIds.map { it.toString() }) }
     }
@@ -110,15 +110,23 @@ object AssistantConfigTools {
         }
     }
 
-    private fun skillsJson(skillManager: SkillManager, assistant: Assistant): JsonObject = buildJsonObject {
+    private fun skillsJson(skillManager: SkillManager): JsonObject = buildJsonObject {
         putJsonArray("skills") {
             skillManager.listSkills().forEach { s ->
                 add(buildJsonObject {
                     put("name", s.name)
                     put("description", s.description)
-                    put("enabled", s.name in assistant.enabledSkills)
+                    put("category", s.category)
+                    put("source", if (s.isBundled) "system" else "user")
                 })
             }
+        }
+        putJsonObject("category_counts") {
+            skillManager.listSkills()
+                .groupingBy { it.category }
+                .eachCount()
+                .toSortedMap()
+                .forEach { (category, count) -> put(category, count) }
         }
     }
 
@@ -217,9 +225,9 @@ object AssistantConfigTools {
             tool(
                 name = "read_assistant_config",
                 description = """
-                    Read this assistant's own configuration: system prompt (full text), enabled skills,
+                    Read this assistant's own configuration: system prompt (full text),
                     attached mode injections and lorebooks (full content), plus the global inventory of
-                    all mode injections / lorebooks (id + name) and all available skills.
+                    all mode injections / lorebooks (id + name) and every installed skill with its category.
                 """,
             ) {
                 val settings = settingsStore.settingsFlow.first()
@@ -237,7 +245,7 @@ object AssistantConfigTools {
                     putJsonArray("global_lorebooks") {
                         settings.lorebooks.forEach { add(lorebookJson(it, attached = it.id in assistant.lorebookIds)) }
                     }
-                    put("skills", skillsJson(skillManager, assistant))
+                    put("skills", skillsJson(skillManager))
                 }
             },
             // ------------------------------------------------- update_system_prompt
@@ -272,61 +280,15 @@ object AssistantConfigTools {
             tool(
                 name = "list_skills",
                 description = """
-                    List all available skills with their name, description and whether they are currently
-                    enabled on this assistant. Skill files are read-only here; use toggle_skill to enable
-                    or disable one for this assistant.
+                    List every installed skill with its name, description and category. Nothing is
+                    "enabled": all of them are callable with use_skill, and skill_search is the cheaper
+                    way to find the right one by task words.
                 """,
             ) {
-                val assistant = refreshAssistant()
-                    ?: return@tool err("no_assistant", "The calling assistant could not be resolved for this session.")
+                val inventory = skillsJson(skillManager)
                 ok(
-                    "skills" to (skillsJson(skillManager, assistant)["skills"] ?: JsonArray(emptyList())),
-                    "enabled_skills" to JsonArray(assistant.enabledSkills.sorted().map { JsonPrimitive(it) }),
-                )
-            },
-            // -------------------------------------------------------- toggle_skill
-            tool(
-                name = "toggle_skill",
-                description = """
-                    Enable or disable a skill for this assistant by name (see list_skills for valid names).
-                    Only flips Assistant.enabledSkills; the skill file on disk is never modified.
-                """,
-                properties = {
-                    putJsonObject("name") {
-                        put("type", "string")
-                        put("description", "Skill name exactly as listed by list_skills.")
-                    }
-                    putJsonObject("enabled") {
-                        put("type", "boolean")
-                        put("description", "true to enable, false to disable.")
-                    }
-                },
-                required = listOf("name", "enabled"),
-            ) { args ->
-                val name = strArg(args, "name")?.trim().orEmpty()
-                val enabled = boolArg(args, "enabled", default = true)
-                if (name.isEmpty()) return@tool err("missing_argument", "name is required.")
-                val assistant = refreshAssistant()
-                    ?: return@tool err("no_assistant", "The calling assistant could not be resolved for this session.")
-                val known = skillManager.listSkills().map { it.name }.toSet()
-                if (name !in known) {
-                    return@tool err("unknown_skill", "No skill named '$name'. Call list_skills for the available names.")
-                }
-                if (enabled == (name in assistant.enabledSkills)) {
-                    return@tool ok(
-                        "detail" to JsonPrimitive("skill '$name' already ${if (enabled) "enabled" else "disabled"}"),
-                        "enabled_skills" to JsonArray(assistant.enabledSkills.sorted().map { JsonPrimitive(it) }),
-                    )
-                }
-                val next = assistant.copy(
-                    enabledSkills = if (enabled) assistant.enabledSkills + name else assistant.enabledSkills - name
-                )
-                settingsStore.update { s ->
-                    s.copy(assistants = s.assistants.map { if (it.id == next.id) next else it })
-                }
-                ok(
-                    "detail" to JsonPrimitive("skill '$name' ${if (enabled) "enabled" else "disabled"}"),
-                    "enabled_skills" to JsonArray(next.enabledSkills.sorted().map { JsonPrimitive(it) }),
+                    "skills" to (inventory["skills"] ?: JsonArray(emptyList())),
+                    "category_counts" to (inventory["category_counts"] ?: JsonObject(emptyMap())),
                 )
             },
             // --------------------------------------------------------- skill_write
@@ -393,18 +355,19 @@ object AssistantConfigTools {
                         )
                         put("additionalProperties", JsonPrimitive(true))
                     }
-                    putJsonObject("enable") {
-                        put("type", "boolean")
-                        put(
-                            "description",
-                            "Enable the skill for this assistant after writing. Default false: like any newly installed skill, it stays off until you ask for it. Pass true when you wrote it for a concrete follow-up."
-                        )
-                    }
                 },
                 required = listOf("name", "mode"),
             ) { args ->
                 val name = strArg(args, "name")?.trim().orEmpty()
                 if (name.isEmpty()) return@tool err("missing_argument", "name is required.")
+                systemSkillWriteRefusal(name, skillManager.bundledSkillNames())?.let { code ->
+                    return@tool err(
+                        code,
+                        "'$name' is a system skill bundled with the app and refreshed on update; " +
+                            "editing it here would be reverted or would masquerade as a shipped skill. " +
+                            "Write your own skill under a different name instead.",
+                    )
+                }
                 val mode = SkillWritePlanner.Mode.parse(strArg(args, "mode"))
                     ?: return@tool err(
                         "unknown_mode",
@@ -455,28 +418,6 @@ object AssistantConfigTools {
                                 "Could not write skills/${outcome.name}/ — check free space and that the skill directory is writable."
                             )
                         }
-                        val enable = (args["enable"] as? JsonPrimitive)?.booleanOrNull ?: false
-                        var enabledNow = false
-                        if (enable) {
-                            val assistant = refreshAssistant()
-                            if (assistant != null) {
-                                if (outcome.name in assistant.enabledSkills) {
-                                    enabledNow = true
-                                } else {
-                                    val next = assistant.copy(
-                                        enabledSkills = assistant.enabledSkills + outcome.name
-                                    )
-                                    settingsStore.update { s ->
-                                        s.copy(
-                                            assistants = s.assistants.map { a ->
-                                                if (a.id == next.id) next else a
-                                            }
-                                        )
-                                    }
-                                    enabledNow = true
-                                }
-                            }
-                        }
                         ok(
                             "skill" to JsonPrimitive(outcome.name),
                             "mode" to JsonPrimitive(outcome.mode.name.lowercase()),
@@ -488,13 +429,8 @@ object AssistantConfigTools {
                                 outcome.skillMd.toByteArray(Charsets.UTF_8).size
                             ),
                             "body_chars" to JsonPrimitive(outcome.bodyChars),
-                            "enabled" to JsonPrimitive(enabledNow),
                             "note" to JsonPrimitive(
-                                if (enabledNow) {
-                                    "Enabled for this assistant; it becomes callable via use_skill from the NEXT turn."
-                                } else {
-                                    "Saved but not enabled — call toggle_skill(name, true) to make it usable."
-                                }
+                                "Saved and immediately usable — no enable step: call skill_search then use_skill(name)."
                             ),
                         )
                     }
@@ -785,6 +721,19 @@ object AssistantConfigTools {
  * 仅当助手启用了 AssistantConfig 工具组时注入。
  */
 fun assistantConfigPromptHint(): String =
-    "助手配置自管理：可用 read_assistant_config 查看自己的系统提示词、技能开关、关联的模式注入/世界书；" +
-        "可用 update_system_prompt、toggle_skill、upsert_lorebook、delete_lorebook、upsert_mode_injection、" +
-        "delete_mode_injection 修改它们。修改立即生效并持久化；改动前先读取现状，重大改动先向用户确认。"
+    "助手配置自管理：可用 read_assistant_config 查看自己的系统提示词、全部技能与分类、关联的模式注入/世界书；" +
+        "可用 update_system_prompt、upsert_lorebook、delete_lorebook、upsert_mode_injection、" +
+        "delete_mode_injection 修改它们。技能没有开关，装上即可用。修改立即生效并持久化；改动前先读取现状，重大改动先向用户确认。"
+
+/**
+ * Refusal reason for `skill_write`, or null when the name is the model's own.
+ *
+ * System skills ship in `assets/default-skills/` and are updated with the app: a model edit
+ * either gets reverted by the next seeding pass (core, hash-driven) or silently persists while
+ * still being presented as a system skill (non-core, `.seeded` sentinel). Neither is honest, so
+ * the write tool refuses by name; revisions belong in the bundled asset.
+ */
+internal fun systemSkillWriteRefusal(
+    name: String,
+    systemSkillNames: Set<String>,
+): String? = if (name in systemSkillNames) "system_skill_read_only" else null

@@ -29,10 +29,13 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.listSaver
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshots.SnapshotStateList
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -43,6 +46,12 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import me.rerere.hugeicons.HugeIcons
+import me.rerere.hugeicons.stroke.Zap
+import me.rerere.hugeicons.stroke.Book03
+import me.rerere.hugeicons.stroke.Puzzle
+import me.rerere.hugeicons.stroke.Plug01
+import me.rerere.hugeicons.stroke.Folder01
+import me.rerere.hugeicons.stroke.AiBrain01
 import me.rerere.hugeicons.stroke.AiMagic
 import me.rerere.hugeicons.stroke.Alert01
 import me.rerere.hugeicons.stroke.Bookshelf01
@@ -151,6 +160,16 @@ val localNetworkPermission = rememberLocalNetworkPermissionState()
         val hubStyle = settings.displaySetting.settingsHubStyle
         val sections = remember(hubStyle) { settingsHubSections(hubStyle) }
         val shareLabel = stringResource(R.string.setting_page_share)
+        // 每个分区可折叠。状态按分区 id 记在 rememberSaveable 里：进详情页再返回、
+        // 横竖屏旋转都还在，进程被杀后由 SavedState 还原；换 hub 风格时分区集合变了，
+        // 顺带清空避免残留。
+        val collapsedSections = rememberSaveable(
+            hubStyle,
+            saver = listSaver<SnapshotStateList<String>, String>(
+                save = { it.toList() },
+                restore = { mutableStateListOf(*it.toTypedArray()) },
+            ),
+        ) { mutableStateListOf() }
 
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
@@ -171,8 +190,12 @@ val localNetworkPermission = rememberLocalNetworkPermissionState()
 
             sections.forEach { section ->
                 item(section.id.name) {
-                    // Files row needs live storage stats; compute only when that section is shown.
-                    val needsStorage = section.items.contains(SettingsHubItemId.FILES)
+                    val sectionKey = section.id.name
+                    val collapsed = collapsedSections.contains(sectionKey)
+                    // Files row needs live storage stats; compute only when that section is
+                    // shown and expanded — a collapsed group must not touch the filesystem.
+                    val needsStorage =
+                        section.items.contains(SettingsHubItemId.FILES) && !collapsed
                     val storageState by produceState(-1 to 0L, needsStorage) {
                         if (needsStorage) {
                             value = filesManager.countChatFiles()
@@ -185,6 +208,13 @@ val localNetworkPermission = rememberLocalNetworkPermissionState()
                     CardGroup(
                         modifier = Modifier.padding(horizontal = 8.dp),
                         title = { Text(stringResource(section.titleRes(hubStyle))) },
+                        collapsible = true,
+                        collapsed = collapsed,
+                        onToggleCollapsed = {
+                            if (!collapsedSections.remove(sectionKey)) {
+                                collapsedSections.add(sectionKey)
+                            }
+                        },
                     ) {
                         section.items.forEach { itemId ->
                             val def = settingsHubItems.getValue(itemId)
@@ -290,6 +320,7 @@ private fun hubSectionTint(id: SettingsHubSectionId): Color = when (id) {
     SettingsHubSectionId.APPEARANCE -> MaterialTheme.colorScheme.tertiary
     SettingsHubSectionId.MODELS -> MaterialTheme.colorScheme.primary
     SettingsHubSectionId.ASSISTANT -> MaterialTheme.colorScheme.secondary
+    SettingsHubSectionId.EXTENSIONS -> MaterialTheme.colorScheme.primary
     SettingsHubSectionId.DEVICE -> MaterialTheme.colorScheme.tertiary
     SettingsHubSectionId.CONNECTIONS -> MaterialTheme.colorScheme.primary
     SettingsHubSectionId.DATA -> MaterialTheme.colorScheme.onSurfaceVariant
@@ -303,12 +334,18 @@ private fun hubItemIcon(id: SettingsHubItemId): ImageVector = when (id) {
     SettingsHubItemId.NOTIF_PREFS -> HugeIcons.Notification01
     SettingsHubItemId.MODELS -> HugeIcons.AiMagic
     SettingsHubItemId.PROVIDERS -> HugeIcons.Brain02
+    SettingsHubItemId.EMBEDDING -> HugeIcons.AiBrain01
     SettingsHubItemId.SEARCH -> HugeIcons.GlobalSearch
     SettingsHubItemId.SPEECH -> HugeIcons.Megaphone01
     SettingsHubItemId.NETWORK -> HugeIcons.Internet
     SettingsHubItemId.ASSISTANT -> HugeIcons.LookTop
-    SettingsHubItemId.EXTENSIONS -> HugeIcons.Package
+    SettingsHubItemId.QUICK_MESSAGES -> HugeIcons.Zap
+    SettingsHubItemId.PROMPTS -> HugeIcons.Book03
+    SettingsHubItemId.SKILLS -> HugeIcons.Puzzle
+    SettingsHubItemId.PLUGINS -> HugeIcons.Plug01
+    SettingsHubItemId.WORKSPACES -> HugeIcons.Folder01
     SettingsHubItemId.SUB_AGENTS -> HugeIcons.Robot01
+    SettingsHubItemId.AGENT_RUNS -> HugeIcons.Clock02
     SettingsHubItemId.MCP -> HugeIcons.McpServer
     SettingsHubItemId.WORKFLOWS -> HugeIcons.Connect
     SettingsHubItemId.SCHEDULED -> HugeIcons.Clock02

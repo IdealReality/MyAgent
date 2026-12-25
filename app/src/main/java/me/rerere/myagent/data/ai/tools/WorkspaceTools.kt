@@ -140,6 +140,7 @@ private fun createWriteFileTool(
     execute = {
         val params = it.jsonObject
         val path = params.absolutePath("path")
+        requireWorkspaceWriteAllowed(path)
         val text = params.string("text") ?: error("text is required")
         val overwrite = params["overwrite"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull() ?: true
         val entry = workspaceRepository.writeTextInRootfs(workspaceId, path, text, overwrite)
@@ -183,6 +184,7 @@ private fun createEditFileTool(
     execute = {
         val params = it.jsonObject
         val path = params.absolutePath("path")
+        requireWorkspaceWriteAllowed(path)
         val oldText = params.string("old_text") ?: error("old_text is required")
         val newText = params.string("new_text") ?: error("new_text is required")
         val replaceAll = params["replace_all"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull() ?: false
@@ -235,6 +237,7 @@ private fun createCreateFolderTool(
     needsApproval = { needsApproval("workspace_create_folder") || it.pathOutsideWritableRoots("path") },
     execute = {
         val path = it.jsonObject.absolutePath("path")
+        requireWorkspaceWriteAllowed(path)
         val entry = workspaceRepository.createFolderInRootfs(workspaceId, path)
         listOf(UIMessagePart.Text(entry.toJson().toString()))
     },
@@ -638,6 +641,46 @@ private fun kotlinx.serialization.json.JsonObject.absolutePath(name: String): St
 
 // 免强制审批的可写安全区: 工作区文件目录、临时目录和技能目录
 private val WRITABLE_ROOT_PREFIXES = listOf("/workspace", "/tmp", "/skills")
+
+// /app-db 是宿主的 Room 库目录（PRoot 的可写 bind）。文件工具一律拒绝写入它：
+// 只保留 workspace_shell 这一条通道（它默认就需要审批）。审批只决定"弹不弹卡"，
+// 不决定"能不能写"，所以只读语义必须落在 execute 里。
+private const val APP_DB_PREFIX = "/app-db"
+
+private const val APP_DB_WRITE_REFUSED =
+    "/app-db is the app's live database directory and is read-only for the workspace file tools; " +
+        "query it with `sqlite3 -readonly /app-db/my_agent 'SELECT ...'` from workspace_shell, " +
+        "or copy the database into /workspace before modifying it."
+
+/**
+ * 写入是否指向 `/app-db`。
+ *
+ * 写路径不是宿主的 `File` 解析：`WorkspaceTools.writeTextInRootfs` 把路径 `shellQuote` 后交给
+ * rootfs 内的 shell（`runRootfsCommand`），所以路径语义是 PRoot 的 guest 语义 ——
+ * `/app-db/..` 就是 guest 的 `/`，`/app-db/../databases/x` 落在 rootfs 的 `/databases/x`，
+ * 不碰宿主库目录。因此这里先折叠 `.` / `..`，只按折叠后的首段判断，
+ * 既不误拒 `/workspace/notes/../x`，也能挡住 `/workspace/../../app-db/my_agent`。
+ */
+internal fun String.isAppDbWriteTarget(): Boolean =
+    collapseSegments(trimEnd('/').ifBlank { "/" }.split('/').filter { it.isNotEmpty() })
+        .firstOrNull() == APP_DB_PREFIX.trimStart('/')
+
+/** 文件工具的写入入口守卫：命中 /app-db 直接抛，审批通过也写不了。 */
+internal fun requireWorkspaceWriteAllowed(path: String) {
+    require(!path.isAppDbWriteTarget()) { APP_DB_WRITE_REFUSED }
+}
+
+private fun collapseSegments(parts: List<String>): List<String> {
+    val out = ArrayList<String>(parts.size)
+    for (part in parts) {
+        when (part) {
+            "", "." -> Unit
+            ".." -> if (out.isNotEmpty()) out.removeAt(out.size - 1)
+            else -> out.add(part)
+        }
+    }
+    return out
+}
 
 private fun kotlinx.serialization.json.JsonElement.pathOutsideWritableRoots(name: String): Boolean =
     runCatching {

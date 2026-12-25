@@ -60,6 +60,8 @@ class SettingsSearchIndexTest {
 
     @Test
     fun `every row belongs to a known hub group`() {
+        // Extensions 分区（SettingsHubCatalog.kt:358-363）持有 QuickMessages 等行；它一直是
+        // 合法 hub 分组，只是此前没有任何搜索行落在那里，白名单也就没列它。
         val classicGroups = setOf(
             R.string.setting_page_group_appearance,
             R.string.setting_page_group_models,
@@ -68,6 +70,7 @@ class SettingsSearchIndexTest {
             R.string.setting_page_group_connections,
             R.string.setting_page_group_data,
             R.string.setting_page_group_about,
+            R.string.setting_page_group_extensions,
             R.string.settings,
         )
         val reorganizedGroups = setOf(
@@ -78,6 +81,7 @@ class SettingsSearchIndexTest {
             R.string.setting_page_group_connections_reorg,
             R.string.setting_page_group_data,
             R.string.setting_page_group_about,
+            R.string.setting_page_group_extensions,
             R.string.settings,
         )
         settingsSearchIndex(developerMode = true, hubStyle = me.rerere.myagent.data.datastore.SettingsHubStyle.CLASSIC)

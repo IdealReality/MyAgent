@@ -588,6 +588,128 @@
   --shadow-2xl: 3px 3px 0px 0px hsl(206.1538 28.0576% 27.2549% / 2.5);
 }
 
+/*
+ * "aero" — generated with ui-ux-pro-max (design-system/myagent/MASTER.md).
+ * Minimalism & Swiss Style, Messenger blue + online green, Inter.
+ */
+:root[data-theme="aero"] {
+  --background: #ffffff;
+  --foreground: #0f172a;
+  --card: #ffffff;
+  --card-foreground: #0f172a;
+  --popover: #ffffff;
+  --popover-foreground: #0f172a;
+  --primary: #2563eb;
+  --primary-foreground: #ffffff;
+  --secondary: #e8eefc;
+  --secondary-foreground: #1e3a8a;
+  --muted: #f1f5fd;
+  --muted-foreground: #475569;
+  --accent: #e7f6f0;
+  --accent-foreground: #05543c;
+  --destructive: #dc2626;
+  --destructive-foreground: #ffffff;
+  --border: #e4ecfc;
+  --input: #d9e4f7;
+  --ring: #2563eb;
+  --chart-1: #2563eb;
+  --chart-2: #6366f1;
+  --chart-3: #059669;
+  --chart-4: #0891b2;
+  --chart-5: #7c3aed;
+  --sidebar: #f7faff;
+  --sidebar-foreground: #0f172a;
+  --sidebar-primary: #2563eb;
+  --sidebar-primary-foreground: #ffffff;
+  --sidebar-accent: #e8eefc;
+  --sidebar-accent-foreground: #1e3a8a;
+  --sidebar-border: #e4ecfc;
+  --sidebar-ring: #2563eb;
+  --font-sans:
+    "Inter", "Inter var", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI",
+    Roboto, "Helvetica Neue", Arial, "Noto Sans", sans-serif, "Apple Color Emoji", "Segoe UI Emoji",
+    "Segoe UI Symbol", "Noto Color Emoji";
+  --font-serif: ui-serif, Georgia, Cambria, "Times New Roman", Times, serif;
+  --font-mono:
+    "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono",
+    "Courier New", monospace;
+  --radius: 0.5rem;
+  --shadow-x: 0;
+  --shadow-y: 1px;
+  --shadow-blur: 2px;
+  --shadow-spread: 0px;
+  --shadow-opacity: 0.06;
+  --shadow-color: hsl(220 43% 11%);
+  --shadow-2xs: 0 1px 2px 0px hsl(220 43% 11% / 0.04);
+  --shadow-xs: 0 1px 2px 0px hsl(220 43% 11% / 0.05);
+  --shadow-sm: 0 1px 2px 0px hsl(220 43% 11% / 0.06), 0 1px 3px -1px hsl(220 43% 11% / 0.06);
+  --shadow: 0 1px 2px 0px hsl(220 43% 11% / 0.06), 0 2px 4px -1px hsl(220 43% 11% / 0.07);
+  --shadow-md: 0 1px 2px 0px hsl(220 43% 11% / 0.06), 0 4px 8px -2px hsl(220 43% 11% / 0.08);
+  --shadow-lg: 0 2px 4px 0px hsl(220 43% 11% / 0.06), 0 8px 16px -4px hsl(220 43% 11% / 0.1);
+  --shadow-xl: 0 4px 8px 0px hsl(220 43% 11% / 0.06), 0 16px 24px -6px hsl(220 43% 11% / 0.12);
+  --shadow-2xl: 0 8px 16px 0px hsl(220 43% 11% / 0.08), 0 24px 40px -8px hsl(220 43% 11% / 0.16);
+  --tracking-normal: 0em;
+  --spacing: 0.25rem;
+}
+
+:root.dark[data-theme="aero"] {
+  --background: #0b1220;
+  --foreground: #e4eaf2;
+  --card: #111a2b;
+  --card-foreground: #e4eaf2;
+  --popover: #162033;
+  --popover-foreground: #e4eaf2;
+  --primary: #3b82f6;
+  --primary-foreground: #041124;
+  --secondary: #1b2537;
+  --secondary-foreground: #d8e2f0;
+  --muted: #17202f;
+  --muted-foreground: #97a6bc;
+  --accent: #123227;
+  --accent-foreground: #7ce3ba;
+  --destructive: #f87171;
+  --destructive-foreground: #1a0909;
+  --border: #23304a;
+  --input: #2b3a55;
+  --ring: #3b82f6;
+  --chart-1: #60a5fa;
+  --chart-2: #818cf8;
+  --chart-3: #34d399;
+  --chart-4: #22d3ee;
+  --chart-5: #a78bfa;
+  --sidebar: #0e1830;
+  --sidebar-foreground: #e4eaf2;
+  --sidebar-primary: #3b82f6;
+  --sidebar-primary-foreground: #041124;
+  --sidebar-accent: #1b2537;
+  --sidebar-accent-foreground: #d8e2f0;
+  --sidebar-border: #23304a;
+  --sidebar-ring: #3b82f6;
+  --font-sans:
+    "Inter", "Inter var", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI",
+    Roboto, "Helvetica Neue", Arial, "Noto Sans", sans-serif, "Apple Color Emoji", "Segoe UI Emoji",
+    "Segoe UI Symbol", "Noto Color Emoji";
+  --font-serif: ui-serif, Georgia, Cambria, "Times New Roman", Times, serif;
+  --font-mono:
+    "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono",
+    "Courier New", monospace;
+  --radius: 0.5rem;
+  --shadow-x: 0;
+  --shadow-y: 1px;
+  --shadow-blur: 2px;
+  --shadow-spread: 0px;
+  --shadow-opacity: 0.32;
+  --shadow-color: hsl(220 60% 2%);
+  --shadow-2xs: 0 1px 2px 0px hsl(220 60% 2% / 0.3);
+  --shadow-xs: 0 1px 2px 0px hsl(220 60% 2% / 0.35);
+  --shadow-sm: 0 1px 2px 0px hsl(220 60% 2% / 0.4), 0 1px 3px -1px hsl(220 60% 2% / 0.4);
+  --shadow: 0 1px 2px 0px hsl(220 60% 2% / 0.4), 0 2px 4px -1px hsl(220 60% 2% / 0.45);
+  --shadow-md: 0 1px 2px 0px hsl(220 60% 2% / 0.4), 0 4px 8px -2px hsl(220 60% 2% / 0.5);
+  --shadow-lg: 0 2px 4px 0px hsl(220 60% 2% / 0.4), 0 8px 16px -4px hsl(220 60% 2% / 0.55);
+  --shadow-xl: 0 4px 8px 0px hsl(220 60% 2% / 0.4), 0 16px 24px -6px hsl(220 60% 2% / 0.6);
+  --shadow-2xl: 0 8px 16px 0px hsl(220 60% 2% / 0.45), 0 24px 40px -8px hsl(220 60% 2% / 0.65);
+}
+
 @theme inline {
   --color-background: var(--background);
   --color-foreground: var(--foreground);
@@ -686,4 +808,70 @@
 .styled-scrollbar {
   scrollbar-width: thin;
   scrollbar-color: var(--border) transparent;
+}
+
+/*
+ * Browser-level virtualization for long conversations.
+ *
+ * Every message stays in the DOM (anchors, quick-jump and stick-to-bottom keep working), but
+ * off-screen subtrees skip layout/paint. `auto` in contain-intrinsic-size remembers the last
+ * measured height, so scrolling back up does not jump. The streaming tail is excluded in
+ * ConversationTimeline because its height changes on every frame.
+ */
+.conversation-message-window {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 320px;
+}
+
+/* Coarse pointers (touch): a 24px icon button keeps its visual size but gets a 44px hit area. */
+@media (pointer: coarse) {
+  [data-touch-hit="44"] {
+    position: relative;
+  }
+
+  [data-touch-hit="44"]::after {
+    content: "";
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    width: 44px;
+    height: 44px;
+    transform: translate(-50%, -50%);
+  }
+
+  /* The enlarged hit areas must not overlap neighbouring action buttons. 24px + 20px = 44px. */
+  [data-message-actions] > div {
+    gap: 1.25rem;
+  }
+
+  /* Quick-jump rows become 44px tall; the rail scrolls when there are many messages. */
+  [data-quick-jump] button {
+    min-height: 44px;
+    min-width: 44px;
+  }
+
+  /* Sidebar conversation rows: 32px default is too tight for a thumb. */
+  [data-slot="sidebar-menu-button"] {
+    min-height: 44px;
+  }
+}
+
+/* Reduced motion: decorative animation and transitions collapse; spinners keep indicating work. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+
+  .animate-spin {
+    animation-duration: 1s !important;
+    animation-iteration-count: infinite !important;
+  }
+
+  html {
+    scroll-behavior: auto !important;
+  }
 }

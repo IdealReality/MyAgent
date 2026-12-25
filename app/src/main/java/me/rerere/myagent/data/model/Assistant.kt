@@ -95,7 +95,8 @@ data class Assistant(
     val backgroundMode: AssistantBackgroundMode = AssistantBackgroundMode.AUTO,
     val modeInjectionIds: Set<Uuid> = emptySet(),      // 关联的模式注入 ID
     val lorebookIds: Set<Uuid> = emptySet(),            // 关联的 Lorebook ID
-    val enabledSkills: Set<String> = emptySet(),        // 启用的 skill 名称列表
+    // 技能不需要逐个启用：所有已安装技能都可通过 `skill_search` / `use_skill` 直接使用，
+    // 助手标签只决定哪些分类常驻在每轮索引里（见 SkillsTools.assistantPreferredSkillCategories）。
     val enableTimeReminder: Boolean = false,            // 时间间隔提醒注入
     val timeReminderIntervalMinutes: Int = 60,          // 时间提醒间隔（分钟，至少 1 分钟）
     // Phase 11 — Sub-agents settings. Defaults to "inherit from main" (null model id +
@@ -133,13 +134,14 @@ data class Assistant(
     // from the next turn; the turn that triggered it keeps its raw history.
     // Appended last on purpose: a new field may never shift the position of an existing one.
     val enableCompactContextTool: Boolean = false,
-    // Phase 17 (①) — Progressive tool exposure. DIRECT (default) keeps the historical behaviour:
-    // every enabled MCP tool's schema is injected on every request. PROGRESSIVE_CATALOG replaces
-    // the MCP portion of the tool list with the small `tool_search` / `tool_open` pair, and only
-    // activated schemas get injected (from the following turn onwards). Local tools are never
-    // catalogued — only MCP tools — so the blast radius of this phase stays small.
+    // Phase 17 (①) — tool exposure. AUTO (default) sends a small surface directly and switches
+    // to the `tool_search` / `tool_open` pair once the surface outgrows
+    // TOOL_SURFACE_AUTO_DIRECT_MAX; PROGRESSIVE_CATALOG always catalogues, DIRECT always
+    // serializes (still capped by TOOL_SURFACE_HARD_DIRECT_MAX). Both local and MCP tools are
+    // catalogued — the cheap, constantly-used local groups stay direct via
+    // LocalToolGroupPolicy.ALWAYS_DIRECT.
     // Appended last on purpose: a new field may never shift the position of an existing one.
-    val toolSurfaceMode: ToolSurfaceMode = ToolSurfaceMode.DIRECT,
+    val toolSurfaceMode: ToolSurfaceMode = ToolSurfaceMode.AUTO,
     // T-04 / (4) - let `subagent_dispatch` carry a slice of THIS conversation to the
     // sub-agent. Off by default, and the flag gates the tool SCHEMA as well as the
     // behaviour: with it off, the subagent_dispatch definition is byte-identical to the
@@ -206,6 +208,13 @@ data class Assistant(
     // Appended last on purpose: a new field may never shift the position of an existing one.
     @EncodeDefault(EncodeDefault.Mode.NEVER)
     val trpgStateInjection: Boolean = false,
+    /**
+     * 这个助手对应的「agent 工具端 Web 控制台」地址。
+     *
+     * 非空时，在聊天页的助手选择器里选中本助手不会进入聊天，而是直接打开这个网页
+     * （见 ChatDrawer 的 AssistantPicker 回调）。null = 普通聊天助手。
+     */
+    val webConsoleUrl: String? = null,
 )
 
 @Serializable

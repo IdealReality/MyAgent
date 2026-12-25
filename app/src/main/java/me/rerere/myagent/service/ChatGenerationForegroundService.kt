@@ -6,7 +6,9 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
@@ -19,11 +21,52 @@ import java.util.concurrent.atomic.AtomicBoolean
 private const val TAG = "ChatGenerationFgs"
 
 /**
+ * Upper bound for one wake-lock **lease**. A missed release() used to hold the CPU forever, so
+ * the lock is always time-boxed; the service renews the lease while work is still wanted (see
+ * [WAKE_LOCK_RENEW_INTERVAL_MS]), so a cap can never cut a live run short. 15 minutes covers a
+ * long tool-heavy turn, and any turn still running past it simply gets a fresh lease.
+ */
+internal const val WAKE_LOCK_TIMEOUT_MS = 15 * 60 * 1000L
+
+/**
+ * How often the lease is renewed while a generation is wanted. Must be comfortably shorter than
+ * [WAKE_LOCK_TIMEOUT_MS]: with a 15-minute lease a 5-minute tick survives two missed renewals
+ * (Doze coalescing the timer, a stalled main thread) before the CPU could sleep mid-turn.
+ */
+internal const val WAKE_LOCK_RENEW_INTERVAL_MS = 5 * 60 * 1000L
+
+/**
+ * Whether a renewal tick must re-acquire the wake lock: only while a run is still desired, and
+ * only when the lease outlives the renewal interval (otherwise the lock would lapse between
+ * ticks and the CPU could sleep mid-generation). Pure so the invariant is unit-tested without a
+ * PowerManager.
+ */
+internal fun shouldRenewWakeLock(
+    desiredRun: Boolean,
+    leaseMs: Long = WAKE_LOCK_TIMEOUT_MS,
+    intervalMs: Long = WAKE_LOCK_RENEW_INTERVAL_MS,
+): Boolean = desiredRun && leaseMs > intervalMs
+
+/**
  * Keeps an interactive generation alive after the UI is backgrounded. It owns no generation
  * state; [ChatService] starts it before a request begins and stops it after the final task ends.
  */
 class ChatGenerationForegroundService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
+    private val renewalHandler by lazy { Handler(Looper.getMainLooper()) }
+    private val renewWakeLock = object : Runnable {
+        override fun run() {
+            if (!shouldRenewWakeLock(shouldRun.get())) {
+                // A stop raced this tick: the service is either tearing down or already stopped.
+                releaseWakeLock()
+                return
+            }
+            // Reference-counted(false): acquire() on a held lock re-arms its timeout, which is
+            // exactly the renewal we want — no release/acquire gap where the CPU could sleep.
+            acquireWakeLock()
+            renewalHandler.postDelayed(this, WAKE_LOCK_RENEW_INTERVAL_MS)
+        }
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -33,6 +76,7 @@ class ChatGenerationForegroundService : Service() {
         // newer generation.
         if (!shouldRun.get()) {
             readiness.markUnavailable()
+            cancelWakeLockRenewal()
             stopForeground(STOP_FOREGROUND_REMOVE)
             releaseWakeLock()
             stopSelfResult(startId)
@@ -41,10 +85,12 @@ class ChatGenerationForegroundService : Service() {
 
         if (!startForegroundCompat()) {
             readiness.markUnavailable()
+            cancelWakeLockRenewal()
             stopSelf(startId)
             return START_NOT_STICKY
         }
         acquireWakeLock()
+        scheduleWakeLockRenewal()
         // Do not let ChatService open the streaming socket until both startForeground() and the
         // partial wake lock are active. Merely calling startForegroundService() does not provide
         // that ordering guarantee when the user presses Home immediately after Send.
@@ -56,6 +102,7 @@ class ChatGenerationForegroundService : Service() {
 
     override fun onDestroy() {
         if (shouldRun.get()) readiness.markUnavailable()
+        cancelWakeLockRenewal()
         releaseWakeLock()
         super.onDestroy()
     }
@@ -112,7 +159,10 @@ class ChatGenerationForegroundService : Service() {
                 wakeLock = it
             }
             ?: return
-        if (!lock.isHeld) lock.acquire()
+        // Always acquire, even when held: with reference counting off, acquire() on a held lock
+        // re-arms its timeout — that IS the renewal. Skipping it while held is what let a turn
+        // longer than one lease silently lose the CPU.
+        lock.acquire(WAKE_LOCK_TIMEOUT_MS)
     }
 
     private fun releaseWakeLock() {
@@ -120,6 +170,20 @@ class ChatGenerationForegroundService : Service() {
             wakeLock?.takeIf { it.isHeld }?.release()
         }.onFailure { Log.w(TAG, "Unable to release chat-generation wake lock", it) }
         wakeLock = null
+    }
+
+    /**
+     * Arm the renewal tick. Called on every (re)start: the run can outlive one lease (a long
+     * tool-heavy turn), and without renewal the CPU is allowed to sleep mid-stream after
+     * [WAKE_LOCK_TIMEOUT_MS].
+     */
+    private fun scheduleWakeLockRenewal() {
+        renewalHandler.removeCallbacks(renewWakeLock)
+        renewalHandler.postDelayed(renewWakeLock, WAKE_LOCK_RENEW_INTERVAL_MS)
+    }
+
+    private fun cancelWakeLockRenewal() {
+        renewalHandler.removeCallbacks(renewWakeLock)
     }
 
     companion object {

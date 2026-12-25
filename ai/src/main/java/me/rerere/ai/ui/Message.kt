@@ -25,6 +25,13 @@ data class UIMessage(
     val modelId: Uuid? = null,
     val usage: TokenUsage? = null,
     val translation: String? = null,
+    /**
+     * 同桌/群聊里这条 assistant 消息由哪一位助手写出。null = 会话默认助手。
+     *
+     * 只在渲染与编排层读取：provider 转换不碰它，所以它不会进入请求体；老数据与单助手
+     * 会话解码后全是 null，行为与加字段前完全一致。
+     */
+    val authorAssistantId: Uuid? = null,
     // 请求期间生成的内部消息；该标记仅在内存中使用
     @Transient
     val isSynthetic: Boolean = false,

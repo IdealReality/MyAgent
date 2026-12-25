@@ -58,11 +58,11 @@ flowchart LR
 
 ### 可复用资产
 
-- **本地 skills** —— 随仓库分发 13 个（代回消息、哈希计算、互动地图、厨房冒险、心情记录、晨间简报、通知摘要与建议、OpenClaw 技能转换、二维码、维基查询、通知转发、3D 文字、虚拟钢琴）；支持 zip / URL 导入、隔离测试、让模型自己写。
+- **本地 skills** —— 随 APK 内置 8 个：`agent-core`（能力地图，auto-load：工具面按组导航 + 各域打法入口 + 完整 `TOOLS.md` 索引）、`autonomous-agent`（跨轮次存活纪律：写前状态、证据门槛、学习日志），以及 6 个域打法 `remote-dev`、`device-automation`、`long-run-governance`、`agent-assets`、`notifications-messaging`、`media-generation`；出厂、升级与**新建助手**时都默认带 `agent-core`（升级迁移只补一次，新建走数据类默认）；技能页把这 8 个随包技能固定在“系统技能”区（随应用更新、不参与分组、不能整组删除），助手扩展页把它们列在“共用技能”里，其中 `agent-core` 锁定不可关、其余 7 个可按助手关掉，迁移不会把它们重新打开；LLM 侧同样封死——`toggle_skill` 拒绝关 `agent-core`，`skill_write` 拒绝改写系统技能名，`skill_install_*` 覆盖系统技能会在返回里带 `overwrote_system_skill` 警告。精选目录里另有 13 个可一键安装的示例（代回消息、哈希计算、互动地图、厨房冒险、心情记录、晨间简报、通知摘要与建议、OpenClaw 技能转换、二维码、维基查询、通知转发、3D 文字、虚拟钢琴）；支持 zip / URL 导入、隔离测试、让模型自己写。
 - **子 agent（专家）** —— 各自独立的 prompt、模型、工具面、命名空间与记忆；按名字派发，可并行。
 - **冷记忆** —— 一个 Markdown 目录，按需检索，不常驻上下文。
 - **工作流** —— 动作之间可传值，凭据放加密 secret store，不写在定义里。
-- **JS 插件内核（QuickJS）** —— 用 manifest + `main.js` 加工具，不必改 APK；内置跑团插件（`trpg_dice` 等）就是这么来的，见 [docs/TRPG.md](docs/TRPG.md)。
+- **JS 插件内核（QuickJS）** —— 用 manifest + `main.js` + `hooks`（`before_turn` / `after_tool`）加工具，不必改 APK。随 APK 只内置一个插件 **BreakRestrictions 6.2.0-myagent.1**（OMP 同名插件移植：四档执行契约注入、紧凑提示包、`after_tool` 拒答净化/软退让裁尾、21 个 `br_*` 工具）；其它插件一律由用户导入，厂包不再塞示例/跑团插件。
 
 ### 模型与多模态
 
@@ -154,7 +154,8 @@ cd MyAgent
 | `speech/` | TTS / STT |
 | `workspace/` · `vm/` | PRoot 工作区与 QEMU 虚拟机（[docs/VIRTUAL-MACHINES.md](docs/VIRTUAL-MACHINES.md)） |
 | `web/` · `web-ui/` | 内置 Web 服务器与前端 |
-| `skills/` | 随仓库分发的 skills |
+| `app/src/main/assets/default-skills/` | 随 APK 内置的 skills（`agent-core` 等 8 个，首次启动播种到用户目录） |
+| `skills/` | 精选目录里可安装的 skills（不随包，按需拉取） |
 | `docs/` | 设计、功能清单与工程记录 |
 
 ## 文档
@@ -198,7 +199,7 @@ cd MyAgent
 **MyAgent** is an on-device Android LLM agent: a personal continuation of `rikkahub → rikkahub-agent`, de-forked on 2026-10-07 (formerly `rikkahub-agent-pure`) and maintained here. It keeps the entire upstream surface and focuses on three things upstream does not:
 
 - **Remote work** — a real SSH terminal (multi-tab, truecolor SGR, persistent `tmux`/`screen`/`abduco` sessions, alt-screen and Ink-style TUI support), remote LSP/DAP over SSH, MCP servers over `ssh stdio`.
-- **Reusable assets** — installable local skills, named sub-agents with their own model/tool surface/memory, cold memory (Markdown read on demand), workflow data flow with an encrypted secret store, a QuickJS plugin kernel.
+- **Reusable assets** — local skills shipped in the APK (`agent-core`, the auto-loaded capability map that indexes every tool group, plus `autonomous-agent` and six domain playbooks: remote dev, device automation, long-run governance, agent assets, notifications/messaging, media generation; 13 more sample skills are one tap away in the catalog), named sub-agents with their own model/tool surface/memory, cold memory (Markdown read on demand), workflow data flow with an encrypted secret store, a QuickJS plugin kernel.
 - **Long-run survival** (internally *Pure*, **everything off by default**) — a per-purpose usage ledger with enforced orchestration budgets, on-demand tool exposure (`tool_search` / `tool_open`), tool-result budgets with disk spill, model-initiated compaction, execution retries, and dispatch keep-alive.
 
 Build (JDK 17, Android SDK, bun + pnpm on `PATH`):

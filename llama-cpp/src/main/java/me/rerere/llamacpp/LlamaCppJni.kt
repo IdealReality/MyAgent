@@ -160,4 +160,29 @@ object LlamaCppJni {
             ),
             Charsets.UTF_8,
         )
+
+    // ---- Embeddings (ported from origin/moxw) ----
+
+    /** Creates an embedding context on an already-loaded model. 0 on failure. */
+    external fun nativeCreateEmbedContext(modelHandle: Long, nCtx: Int, nThreads: Int): Long
+
+    /** Releases a handle from [nativeCreateEmbedContext]. Safe to call with 0. Free it before
+     *  the model it was created from, as with the chat context. */
+    external fun nativeFreeEmbedContext(handle: Long)
+
+    /** What the engine makes of the loaded GGUF, as a JSON object: `dim`, `pooling`,
+     *  `has_encoder`, `has_decoder`, `n_ctx_train`. */
+    external fun nativeEmbedModelInfo(handle: Long): String
+
+    /**
+     * Embeds one text, returning its (unnormalised) pooled vector.
+     *
+     * Bytes, not a String, for the reason the chat path carries bytes: a document with an
+     * emoji in it is standard UTF-8, which is not what a jstring may hold.
+     */
+    external fun nativeEmbed(handle: Long, textUtf8: ByteArray): FloatArray
+
+    /** [nativeEmbed] with a String in and out. */
+    fun embed(handle: Long, text: String): FloatArray =
+        nativeEmbed(handle, text.toByteArray(Charsets.UTF_8))
 }

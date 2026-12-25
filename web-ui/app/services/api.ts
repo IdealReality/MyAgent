@@ -25,8 +25,9 @@ export class ApiError extends Error {
   }
 }
 
-const WEB_AUTH_STORAGE_KEY = "rikkahub:web-auth";
-const WEB_AUTH_REQUIRED_EVENT = "rikkahub:web-auth-required";
+const WEB_AUTH_STORAGE_KEY = "myagent:web-auth";
+const LEGACY_WEB_AUTH_STORAGE_KEY = "rikkahub:web-auth";
+const WEB_AUTH_REQUIRED_EVENT = "myagent:web-auth-required";
 const WEB_AUTH_EXPIRY_SKEW_MILLIS = 10_000;
 const WEB_AUTH_QUERY_KEY = "access_token";
 
@@ -36,8 +37,13 @@ function isBrowser(): boolean {
 
 function readStoredWebAuth(): WebAuthTokenResponse | null {
   if (!isBrowser()) return null;
-  const raw = window.localStorage.getItem(WEB_AUTH_STORAGE_KEY);
+  const raw = window.localStorage.getItem(WEB_AUTH_STORAGE_KEY)
+    ?? window.localStorage.getItem(LEGACY_WEB_AUTH_STORAGE_KEY);
   if (!raw) return null;
+  if (!window.localStorage.getItem(WEB_AUTH_STORAGE_KEY)) {
+    window.localStorage.setItem(WEB_AUTH_STORAGE_KEY, raw);
+    window.localStorage.removeItem(LEGACY_WEB_AUTH_STORAGE_KEY);
+  }
 
   try {
     const parsed = JSON.parse(raw) as Partial<WebAuthTokenResponse>;
@@ -51,7 +57,7 @@ function readStoredWebAuth(): WebAuthTokenResponse | null {
 }
 
 function isWebAuthExpired(expiresAt: number): boolean {
-  return Date.now() >= expiresAt - WEB_AUTH_EXPIRY_SKEW_MILLIS;
+  return expiresAt > 0 && Date.now() >= expiresAt - WEB_AUTH_EXPIRY_SKEW_MILLIS;
 }
 
 function getValidWebAuthToken(): string | null {
@@ -109,9 +115,17 @@ export function setWebAuthToken(token: string, expiresAt: number): void {
   window.localStorage.setItem(WEB_AUTH_STORAGE_KEY, JSON.stringify({ token, expiresAt }));
 }
 
+export async function bootstrapLocalSession(): Promise<void> {
+  if (!isBrowser() || !["localhost", "127.0.0.1", "::1"].includes(window.location.hostname)) return;
+  if (getValidWebAuthToken()) return;
+  const response = await ky.post("/api/auth/session", { timeout: 10000 }).json<WebAuthTokenResponse>();
+  setWebAuthToken(response.token, response.expiresAt);
+}
+
 export function clearWebAuthToken(): void {
   if (!isBrowser()) return;
   window.localStorage.removeItem(WEB_AUTH_STORAGE_KEY);
+  window.localStorage.removeItem(LEGACY_WEB_AUTH_STORAGE_KEY);
 }
 
 export function onWebAuthRequired(
@@ -124,10 +138,13 @@ export function onWebAuthRequired(
     listener(customEvent.detail);
   };
   window.addEventListener(WEB_AUTH_REQUIRED_EVENT, handler);
-
   return () => {
     window.removeEventListener(WEB_AUTH_REQUIRED_EVENT, handler);
   };
+}
+
+export function getWebSocketAccessToken(): string | null {
+  return getValidWebAuthToken();
 }
 
 export function appendWebAuthQuery(url: string): string {
@@ -135,7 +152,6 @@ export function appendWebAuthQuery(url: string): string {
 
   const token = getValidWebAuthToken();
   if (!token) return url;
-
   const [pathWithQuery, hash = ""] = url.split("#", 2);
   const separator = pathWithQuery.includes("?") ? "&" : "?";
   const encodedToken = encodeURIComponent(token);

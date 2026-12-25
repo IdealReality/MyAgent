@@ -45,6 +45,7 @@ object ToolApprovalDefaults {
      */
     val DANGEROUS_TOOLS: Set<String> = setOf(
         // Shell / arbitrary code execution
+        "skill_write",             // rewrites a skill's files on disk (persists across launches)
         "transcribe_audio_file",  // decodes + sends arbitrary audio files to the recognizer
         "eval_javascript",
 

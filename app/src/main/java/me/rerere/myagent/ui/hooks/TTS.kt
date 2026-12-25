@@ -4,15 +4,10 @@ import android.content.Context
 import android.util.Log
 import android.widget.Toast
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.remember
-import androidx.compose.ui.platform.LocalContext
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import me.rerere.tts.model.PlaybackState
@@ -33,40 +28,17 @@ private const val TAG = "TTS"
  * Composable function to remember and manage custom TTS state.
  * Uses user-configured TTS providers instead of system TTS.
  */
+/**
+ * The TTS state is a process-wide singleton (see the Koin registration of [CustomTtsState]).
+ *
+ * It used to be created per composition, which meant the chat screen and the quick-chat overlay
+ * each owned a [me.rerere.tts.controller.TtsController] with its own ExoPlayer: reading a reply
+ * aloud in one surface kept playing underneath the other. The singleton also keeps the configured
+ * provider and speed in sync from settings changes, which the old composable did via
+ * DisposableEffect.
+ */
 @Composable
-fun rememberCustomTtsState(): CustomTtsState {
-    val context = LocalContext.current
-    val settingsStore = koinInject<SettingsStore>()
-    val settings by settingsStore.settingsFlow.collectAsStateWithLifecycle()
-
-    // Remember the CustomTtsState instance across recompositions
-    val ttsState = remember {
-        CustomTtsStateImpl(
-            context = context.applicationContext,
-            settingsStore = settingsStore
-        )
-    }
-
-    // Update the provider when settings change
-    DisposableEffect(
-        settings.selectedTTSProviderId,
-        settings.ttsProviders,
-        settings.defaultTTSPlaybackSpeed,
-    ) {
-        ttsState.updateProvider(settings.getSelectedTTSProvider())
-        ttsState.setSpeed(settings.defaultTTSPlaybackSpeed)
-        onDispose { }
-    }
-
-    // Cleanup resources when the state is disposed
-    DisposableEffect(ttsState) {
-        onDispose {
-            ttsState.cleanup()
-        }
-    }
-
-    return ttsState
-}
+fun rememberCustomTtsState(): CustomTtsState = koinInject()
 
 /**
  * Interface defining the public API of our custom TTS state holder.
@@ -96,6 +68,18 @@ interface CustomTtsState {
      */
     fun speak(text: String, flushCalled: Boolean = true)
 
+    /**
+     * 开始流式朗读会话：之后每句 [appendStream] 依次排队，句间空档不会让播放状态抖动。
+     * @param flush true 丢弃上一轮未播完的内容；false 直接接在后面。
+     */
+    fun beginStream(flush: Boolean = false)
+
+    /** 追加一句到流式会话，不打断正在播放的句子。 */
+    fun appendStream(text: String)
+
+    /** 结束流式会话，队列播完后自动收尾。 */
+    fun endStream()
+
     /** Stops the current speech and clears the queue. */
     fun stop()
 
@@ -121,7 +105,7 @@ interface CustomTtsState {
 /**
  * Internal implementation of CustomTtsState.
  */
-private class CustomTtsStateImpl(
+internal class CustomTtsStateImpl(
     private val context: Context,
     private val settingsStore: SettingsStore
 ) : CustomTtsState, KoinComponent {
@@ -129,8 +113,25 @@ private class CustomTtsStateImpl(
     private val ttsManager by inject<TTSManager>()
     private val controller by lazy { me.rerere.tts.controller.TtsController(context, ttsManager) }
 
-    private val scope = CoroutineScope(Dispatchers.Main)
-    private var currentJob: Job? = null
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+    init {
+        // No screen owns this instance any more, so follow the settings here: swap the provider
+        // only when it actually changed (setProvider(null) stops playback, and settings change for
+        // unrelated reasons all the time) and keep the playback speed current.
+        scope.launch {
+            var lastProviderId: String? = null
+            settingsStore.settingsFlow.collect { settings ->
+                val provider = settings.getSelectedTTSProvider()
+                val id = provider?.id?.toString()
+                if (id != lastProviderId) {
+                    lastProviderId = id
+                    controller.setProvider(provider)
+                }
+                controller.setSpeed(settings.defaultTTSPlaybackSpeed)
+            }
+        }
+    }
 
     override val isAvailable: StateFlow<Boolean> get() = controller.isAvailable
     override val isSpeaking: StateFlow<Boolean> get() = controller.isSpeaking
@@ -146,6 +147,19 @@ private class CustomTtsStateImpl(
     override fun speak(text: String, flushCalled: Boolean) {
         val processed = text.stripMarkdown()
         controller.speak(processed, flushCalled)
+    }
+
+    override fun beginStream(flush: Boolean) {
+        controller.beginStream(flush)
+    }
+
+    override fun appendStream(text: String) {
+        val processed = text.stripMarkdown()
+        if (processed.isNotBlank()) controller.appendStream(processed)
+    }
+
+    override fun endStream() {
+        controller.endStream()
     }
 
     override fun stop() {
@@ -175,11 +189,9 @@ private class CustomTtsStateImpl(
     }
 
     override fun cleanup() {
-        controller.dispose()
-        currentJob?.cancel()
-        currentJob = null
-        // Cancel the parent scope so any future caller that adds a `scope.launch { … }`
-        // doesn't silently leak the launched job past the lifetime of this state.
+        // Kept for callers that want to release the engine explicitly; the singleton is otherwise
+        // torn down with the process.
         scope.cancel()
+        controller.dispose()
     }
 }

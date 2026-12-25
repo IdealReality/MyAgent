@@ -4,7 +4,13 @@ import android.util.Log
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import kotlin.uuid.Uuid
 
 private const val TAG = "AgentRunRepository"
@@ -145,12 +151,13 @@ class AgentRunRepository(private val dao: AgentRunDao) {
 
     /**
      * Flip every supplied row to [AgentRunStatus.process_lost] under the lock. Used by
-     * [AgentRunBootRecovery]; returns the count actually flipped (rows that turned terminal
-     * between the scan and the flip are skipped).
+     * [AgentRunBootRecovery]; returns the ids actually flipped (rows that turned terminal
+     * between the scan and the flip are skipped) so the caller can attach a recovery note
+     * only to rows that really were interrupted.
      */
-    suspend fun markAllProcessLost(ids: List<String>): Int {
-        if (ids.isEmpty()) return 0
-        var flipped = 0
+    suspend fun markAllProcessLost(ids: List<String>): List<String> {
+        if (ids.isEmpty()) return emptyList()
+        val flipped = ArrayList<String>(ids.size)
         runCatching {
             writeMutex.withLock {
                 val now = System.currentTimeMillis()
@@ -165,11 +172,163 @@ class AgentRunRepository(private val dao: AgentRunDao) {
                             lastError = existing.lastError ?: "process killed mid-run",
                         )
                     )
-                    flipped++
+                    flipped += id
                 }
             }
         }.onFailure { logSafe { Log.w(TAG, "markAllProcessLost failed", it) } }
         return flipped
+    }
+
+    /**
+     * Store a recovery note on an interrupted row so the model can be told, the next time
+     * that conversation runs, what happened and that it must verify external state before
+     * repeating anything. The flag lives in `metadata_json`, so the row stays in the ledger
+     * (the page can still show it) and no schema change is needed.
+     *
+     * Best-effort, like every other ledger write.
+     */
+    suspend fun markRecoveryPending(id: String, conversationId: String?, note: String) {
+        if (conversationId.isNullOrBlank()) return
+        runCatching {
+            writeMutex.withLock {
+                val existing = dao.getById(id) ?: return@withLock
+                val base = readMetadata(existing) ?: JsonObject(emptyMap())
+                val next = JsonObject(
+                    base + mapOf(
+                        RECOVERY_PENDING to JsonPrimitive(true),
+                        RECOVERY_NOTE to JsonPrimitive(note.take(RECOVERY_NOTE_MAX)),
+                        CONVERSATION_ID to JsonPrimitive(conversationId),
+                    )
+                )
+                dao.update(existing.copy(metadataJson = boundMetadata(next) ?: existing.metadataJson))
+            }
+        }.onFailure { logSafe { Log.w(TAG, "markRecoveryPending($id) failed", it) } }
+    }
+
+    /**
+     * Read (without clearing) the pending recovery notes for [conversationId]. Returns notes
+     * newest-first, capped at [limit] ([RECOVERY_NOTE_LIMIT] by default) so a pathologically
+     * long backlog can never turn into an unbounded system injection.
+     *
+     * Delivery is deliberately two-phase: [peekRecoveryNotes] is non-destructive and
+     * [ackRecoveryNotes] clears only what a turn actually delivered. The previous one-phase
+     * take-and-clear lost the note whenever the request failed or was cancelled before the
+     * model answered — the next turn then never learned that a previous run was interrupted
+     * mid-side-effect and re-ran the action blindly.
+     *
+     * The candidate rows come from [AgentRunDao.findPendingRecovery] rather than the newest
+     * [RECOVERY_BATCH_LIMIT] rows: scanning a fixed window silently stranded notes on older
+     * runs once a busy install pushed them past it.
+     */
+    suspend fun peekRecoveryNotes(conversationId: String, limit: Int = RECOVERY_NOTE_LIMIT): List<String> {
+        if (conversationId.isBlank() || limit <= 0) return emptyList()
+        return runCatching {
+            val notes = ArrayList<String>(limit)
+            for (run in dao.findPendingRecovery(RECOVERY_BATCH_LIMIT)) {
+                if (notes.size >= limit) break
+                val metadata = readMetadata(run) ?: continue
+                if (metadata[CONVERSATION_ID]?.jsonPrimitive?.contentOrNull != conversationId) continue
+                if (metadata[RECOVERY_PENDING]?.jsonPrimitive?.booleanOrNull != true) continue
+                metadata[RECOVERY_NOTE]?.jsonPrimitive?.contentOrNull
+                    ?.takeIf { it.isNotBlank() }
+                    ?.let(notes::add)
+            }
+            notes
+        }.onFailure { logSafe { Log.w(TAG, "peekRecoveryNotes($conversationId) failed", it) } }
+            .getOrDefault(emptyList())
+    }
+
+    /**
+     * Clear the recovery-note flag from the rows whose note is in [delivered] and belongs to
+     * [conversationId]. Returns how many rows were cleared.
+     *
+     * Only notes that were actually delivered are cleared: a note written between the peek and
+     * this ack (e.g. a second run that just died) stays pending for the next turn instead of
+     * being swallowed by a blanket clear.
+     */
+    suspend fun ackRecoveryNotes(conversationId: String, delivered: Collection<String>): Int {
+        if (conversationId.isBlank() || delivered.isEmpty()) return 0
+        val wanted = delivered.toSet()
+        var cleared = 0
+        runCatching {
+            writeMutex.withLock {
+                for (run in dao.findPendingRecovery(RECOVERY_BATCH_LIMIT)) {
+                    val metadata = readMetadata(run) ?: continue
+                    if (metadata[CONVERSATION_ID]?.jsonPrimitive?.contentOrNull != conversationId) continue
+                    if (metadata[RECOVERY_PENDING]?.jsonPrimitive?.booleanOrNull != true) continue
+                    val note = metadata[RECOVERY_NOTE]?.jsonPrimitive?.contentOrNull ?: continue
+                    if (note !in wanted) continue
+                    val nextMetadata = JsonObject(metadata - RECOVERY_PENDING - RECOVERY_NOTE)
+                    dao.update(run.copy(metadataJson = boundMetadata(nextMetadata) ?: run.metadataJson))
+                    cleared++
+                }
+            }
+        }.onFailure { logSafe { Log.w(TAG, "ackRecoveryNotes($conversationId) failed", it) } }
+        return cleared
+    }
+
+    /**
+     * Build the peek/ack delivery handshake [me.rerere.myagent.data.ai.GenerationLoop] uses for
+     * one generation turn. A fresh instance per turn: the pending-note bookkeeping is
+     * deliberately not shared across turns.
+     */
+    fun recoveryNoteDelivery(): RecoveryNoteDelivery = RecoveryNoteDelivery(
+        peek = { conversationId -> peekRecoveryNotes(conversationId) },
+        ack = { conversationId, notes -> ackRecoveryNotes(conversationId, notes) },
+    )
+
+    /** Record which conversation owns this run, so a recovery note can find it later. */
+    suspend fun attachConversationId(id: String, conversationId: String?) {
+        if (conversationId.isNullOrBlank()) return
+        runCatching {
+            writeMutex.withLock {
+                val existing = dao.getById(id) ?: return@withLock
+                val base = readMetadata(existing) ?: JsonObject(emptyMap())
+                val next = JsonObject(base + (CONVERSATION_ID to JsonPrimitive(conversationId)))
+                dao.update(existing.copy(metadataJson = boundMetadata(next) ?: existing.metadataJson))
+            }
+        }.onFailure { logSafe { Log.w(TAG, "attachConversationId($id) failed", it) } }
+    }
+
+    /**
+     * A person replied in [conversationId]. Any run parked on that conversation's answer is no
+     * longer waiting, so close it as succeeded: the answer resumed the work. Without this the
+     * row would say "waiting for your answer" forever after the answer arrived.
+     *
+     * Returns the rows actually closed (empty when there was nothing waiting). Callers that
+     * own a domain detail table need the rows — the cron domain row must stop saying
+     * `awaiting_answer` too, and only the closed rows name the job to reconcile — so this
+     * reports rows rather than a bare count.
+     */
+    suspend fun resolveAwaitingAnswer(conversationId: String): List<AgentRun> {
+        if (conversationId.isBlank()) return emptyList()
+        val closed = ArrayList<AgentRun>()
+        runCatching {
+            writeMutex.withLock {
+                val now = System.currentTimeMillis()
+                for (run in dao.findByStatus(AgentRunStatus.awaiting_answer.name, RECOVERY_BATCH_LIMIT)) {
+                    val metadata = readMetadata(run) ?: continue
+                    if (metadata[CONVERSATION_ID]?.jsonPrimitive?.contentOrNull != conversationId) continue
+                    val resolved = run.copy(
+                        status = AgentRunStatus.succeeded.name,
+                        updatedAtMs = now,
+                        finishedAtMs = now,
+                        lastError = null,
+                    )
+                    dao.update(resolved)
+                    closed += resolved
+                }
+            }
+        }.onFailure { logSafe { Log.w(TAG, "resolveAwaitingAnswer($conversationId) failed", it) } }
+        return closed
+    }
+
+    /** Conversation id this row belongs to, when the writer recorded one. */
+    fun conversationIdOf(run: AgentRun): String? =
+        readMetadata(run)?.get(CONVERSATION_ID)?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+
+    private fun readMetadata(run: AgentRun): JsonObject? = run.metadataJson?.let {
+        runCatching { Json.parseToJsonElement(it).jsonObject }.getOrNull()
     }
 
     private fun boundMetadata(metadata: JsonObject?): String? {
@@ -188,6 +347,80 @@ class AgentRunRepository(private val dao: AgentRunDao) {
     companion object {
         /** `last_error` column is kept short — full detail lives in the domain table. */
         private const val LAST_ERROR_MAX = 500
+
+        /** `metadata_json` keys for the recovery note (see [peekRecoveryNotes]). */
+        const val CONVERSATION_ID = "conversation_id"
+        const val RECOVERY_PENDING = "recovery_pending"
+        const val RECOVERY_NOTE = "recovery_note"
+
+        private const val RECOVERY_NOTE_MAX = 1_500
+
+        /**
+         * How many pending recovery notes one turn carries. Notes are ~400 chars of system
+         * text each; this bounds a backlog that accumulated over many interrupted runs.
+         */
+        private const val RECOVERY_NOTE_LIMIT = 3
+
+        /**
+         * Upper bound on rows inspected per recovery pass. It is a safety valve, not a time
+         * window: the query already filters to rows still carrying a note, so this only caps
+         * a pathological backlog.
+         */
+        private const val RECOVERY_BATCH_LIMIT = 200
+    }
+}
+
+/**
+ * Peek/ack handshake for one generation turn's durable recovery notes.
+ *
+ * [notesFor] reads the pending notes without clearing them; [confirmFirstResponse] clears
+ * exactly those notes once the model actually answered the request that carried them. A turn
+ * that fails or is cancelled before that point clears nothing, so the next turn injects the
+ * note again instead of losing it — which is the whole point: the model must be told a
+ * previous run died mid-side-effect before it decides to repeat that side effect.
+ *
+ * State is per-turn on purpose (see [AgentRunRepository.recoveryNoteDelivery]); callers must
+ * not share an instance between concurrent generations.
+ */
+class RecoveryNoteDelivery(
+    private val peek: suspend (conversationId: String) -> List<String>,
+    private val ack: suspend (conversationId: String, delivered: List<String>) -> Int,
+) {
+    private var pendingConversationId: String? = null
+    private var pendingNotes: List<String> = emptyList()
+
+    /**
+     * Notes to inject into this turn's first request. Re-peeking on a later turn replaces the
+     * remembered set: the ledger still holds the earlier notes, so the newer peek returns them
+     * again along with anything new.
+     */
+    suspend fun notesFor(conversationId: String): List<String> {
+        val notes = peek(conversationId)
+        pendingConversationId = conversationId
+        pendingNotes = notes
+        return notes
+    }
+
+    /**
+     * The request carrying [notesFor]'s notes completed: the model has seen them, so the ledger
+     * may drop them. Safe to call more than once (and before any peek) — it only acts once and
+     * never throws: a ledger failure must not break a turn that already succeeded.
+     */
+    suspend fun confirmFirstResponse() {
+        val conversationId = pendingConversationId ?: return
+        val notes = pendingNotes
+        pendingConversationId = null
+        pendingNotes = emptyList()
+        if (notes.isEmpty()) return
+        runCatching { ack(conversationId, notes) }
+    }
+
+    companion object {
+        /** A delivery that carries nothing — the default for callers with no ledger. */
+        fun noop(): RecoveryNoteDelivery = RecoveryNoteDelivery(
+            peek = { emptyList() },
+            ack = { _, _ -> 0 },
+        )
     }
 }
 

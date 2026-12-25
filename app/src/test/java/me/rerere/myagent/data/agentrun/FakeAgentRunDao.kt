@@ -54,6 +54,18 @@ class FakeAgentRunDao : AgentRunDao {
     override suspend fun getRecent(limit: Int): List<AgentRun> =
         rows.values.sortedByDescending { it.updatedAtMs }.take(limit)
 
+    override suspend fun findPendingRecovery(limit: Int): List<AgentRun> =
+        rows.values
+            .sortedByDescending { it.updatedAtMs }
+            .filter { it.metadataJson?.contains("recovery_pending") == true }
+            .take(limit)
+
+    override suspend fun findByStatus(status: String, limit: Int): List<AgentRun> =
+        rows.values
+            .sortedByDescending { it.updatedAtMs }
+            .filter { it.status == status }
+            .take(limit)
+
     override suspend fun getByDomainId(kind: String, domainId: String, limit: Int): List<AgentRun> =
         rows.values.filter { it.kind == kind && it.domainId == domainId }
             .sortedByDescending { it.updatedAtMs }.take(limit)

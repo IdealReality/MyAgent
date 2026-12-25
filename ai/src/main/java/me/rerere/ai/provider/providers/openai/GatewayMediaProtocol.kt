@@ -119,18 +119,22 @@ fun gatewayModelFromId(modelId: String): Model = when (inferMediaModelKind(model
  * 只升不降：CHAT → IMAGE / VIDEO 会被改写，已经是 IMAGE / VIDEO 的原样返回，
  * 这样用户手动改过的类型不会被一次刷新反向覆盖。
  */
-fun Model.upgradedMediaKind(): Model = when (inferMediaModelKind(modelId)) {
-    MediaModelKind.IMAGE -> if (type == ModelType.IMAGE) this else copy(
-        type = ModelType.IMAGE,
-        outputModalities = (outputModalities + Modality.IMAGE).distinct(),
-    )
+fun Model.upgradedMediaKind(): Model {
+    // Never touch a type the user (or a richer source such as OpenRouter's catalog) already set.
+    if (type != ModelType.CHAT) return this
+    return when (inferMediaModelKind(modelId)) {
+        MediaModelKind.IMAGE -> copy(
+            type = ModelType.IMAGE,
+            outputModalities = (outputModalities + Modality.IMAGE).distinct(),
+        )
 
-    MediaModelKind.VIDEO -> if (type == ModelType.VIDEO) this else copy(
-        type = ModelType.VIDEO,
-        outputModalities = (outputModalities + Modality.VIDEO).distinct(),
-    )
+        MediaModelKind.VIDEO -> copy(
+            type = ModelType.VIDEO,
+            outputModalities = (outputModalities + Modality.VIDEO).distinct(),
+        )
 
-    MediaModelKind.CHAT -> this
+        MediaModelKind.CHAT -> this
+    }
 }
 
 // —— OpenAI 异步视频协议（Sora / new-api task plugin 共用） ——
@@ -265,4 +269,23 @@ fun shouldFallbackToChatImageEndpoint(statusCode: Int, body: String): Boolean {
         (lower.contains("not found") || lower.contains("not exist") ||
             lower.contains("unknown") || lower.contains("invalid") || lower.contains("no such"))
     return !looksLikeMissingModel
+}
+
+/**
+ * 图像页 / 视频页该选哪个模型。
+ *
+ * 存下来的 id 可能已经不存在（provider 条目被删），或者指向一个对话模型（网关媒体模型
+ * 还没被识别时的旧数据）。两种情况都让页面停在「聊天模型」上却仍然可以点生成，所以只要
+ * 存在该类型的模型，就落回第一个可用项。
+ *
+ * 返回 `null` 表示没有任何该类型的模型——调用方应当保持现状（不要清空用户的选择）。
+ */
+fun pickMediaModelId(
+    currentId: kotlin.uuid.Uuid?,
+    models: List<Model>,
+    type: ModelType,
+): kotlin.uuid.Uuid? {
+    val candidates = models.filter { it.type == type }
+    if (candidates.isEmpty()) return null
+    return if (candidates.any { it.id == currentId }) currentId else candidates.first().id
 }

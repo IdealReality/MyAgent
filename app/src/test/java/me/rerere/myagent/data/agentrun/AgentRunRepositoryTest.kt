@@ -198,7 +198,7 @@ class AgentRunRepositoryTest {
         repo.markTerminal(alreadyDone, AgentRunStatus.succeeded)
 
         val flipped = repo.markAllProcessLost(listOf(running, alreadyDone))
-        assertEquals("only the still-running row should flip", 1, flipped)
+        assertEquals("only the still-running row should flip", 1, flipped.size)
         assertEquals(AgentRunStatus.process_lost.name, repo.getById(running)!!.status)
         assertEquals(
             "an already-terminal row must not be overwritten",

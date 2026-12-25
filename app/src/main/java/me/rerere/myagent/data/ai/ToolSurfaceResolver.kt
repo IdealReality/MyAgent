@@ -1,13 +1,19 @@
 package me.rerere.myagent.data.ai
 
+import android.util.Log
 import me.rerere.ai.core.Tool
 import me.rerere.ai.provider.Modality
 import me.rerere.ai.provider.Model
+import me.rerere.myagent.data.agentdef.LocalToolGroups
 import me.rerere.myagent.data.ai.tools.LocalToolGroupPolicy
 import me.rerere.myagent.data.ai.tools.LocalToolOption
 import me.rerere.myagent.data.ai.tools.LocalTools
+import me.rerere.myagent.data.ai.tools.TOOL_SURFACE_AUTO_DIRECT_MAX
+import me.rerere.myagent.data.ai.tools.TOOL_SURFACE_HARD_DIRECT_MAX
 import me.rerere.myagent.data.ai.tools.ToolInvocationContext
 import me.rerere.myagent.data.ai.tools.ToolInvocationContexts
+import me.rerere.myagent.data.ai.tools.ToolSurfaceMode
+import me.rerere.myagent.data.ai.tools.decideCatalog
 import me.rerere.myagent.data.model.Assistant
 import kotlin.uuid.Uuid
 
@@ -41,6 +47,82 @@ import kotlin.uuid.Uuid
  */
 object ToolSurfaceResolver {
 
+    private const val TAG = "ToolSurface"
+
+    /**
+     * What [resolveSmart] decided, so every call site branches on one value instead of
+     * re-deriving the mode from the assistant.
+     */
+    data class ResolvedToolSurface(
+        /** Tools that keep a full schema this turn. */
+        val tools: List<Tool>,
+        /** Local groups withheld from [tools]; empty when [useCatalog] is false. */
+        val cataloguedGroups: List<LocalToolOption>,
+        /** True when the caller must build the `tool_search` / `tool_open` catalog instead. */
+        val useCatalog: Boolean,
+    )
+
+    /**
+     * Resolve the local surface and decide whether it is catalogued.
+     *
+     * The decision needs the *real* tool count, which only exists after assembly, so this
+     * assembles once and may assemble the direct subset a second time when it has to fall
+     * back to the catalogue. That second pass is bounded by
+     * [LocalToolGroupPolicy.ALWAYS_DIRECT], and it only happens when a surface is large
+     * enough that the extra allocation is irrelevant next to the request it saves.
+     *
+     * @param extraToolCount tools added outside [LocalTools] (MCP, plugins) that also ride
+     *   on every request. Included in the thresholds so a small local surface plus fifty MCP
+     *   tools still catalogues.
+     */
+    fun resolveSmart(
+        localTools: LocalTools,
+        assistant: Assistant,
+        context: ToolInvocationContext,
+        extraToolCount: Int = 0,
+    ): ResolvedToolSurface {
+        val effective = LocalToolGroups.effective(assistant.localTools)
+        fun directSurface(): ResolvedToolSurface = ResolvedToolSurface(
+            tools = localTools.getTools(
+                options = effective,
+                invocationContext = context,
+                disabledToolNames = assistant.disabledLocalTools,
+                workspaceId = assistant.workspaceId?.toString(),
+            ),
+            cataloguedGroups = emptyList(),
+            useCatalog = false,
+        )
+
+        val mode = assistant.toolSurfaceMode
+        if (mode != ToolSurfaceMode.PROGRESSIVE_CATALOG) {
+            val direct = directSurface()
+            val count = direct.tools.size + extraToolCount
+            if (!decideCatalog(mode, count)) return direct
+            if (mode == ToolSurfaceMode.DIRECT) {
+                Log.w(
+                    TAG,
+                    "DIRECT requested but the surface has $count tools (cap " +
+                        "${TOOL_SURFACE_HARD_DIRECT_MAX}); cataloguing instead — a schema block " +
+                        "that large starves the conversation and the model cannot choose reliably.",
+                )
+            }
+        }
+
+        val partition = LocalToolGroupPolicy.partition(effective)
+        val tools = localTools.getTools(
+            options = partition.direct,
+            invocationContext = context,
+            disabledToolNames = assistant.disabledLocalTools,
+            workspaceId = assistant.workspaceId?.toString(),
+        )
+        Log.i(
+            TAG,
+            "catalogued surface: ${tools.size} direct + $extraToolCount extra tools " +
+                "(mode=$mode)",
+        )
+        return ResolvedToolSurface(tools, partition.catalogued, true)
+    }
+
     /**
      * The ONE place the app asks [LocalTools] for a surface. `assistant.localTools` is the
      * canonical option list for every caller (headless paths included — they pass the
@@ -51,10 +133,12 @@ object ToolSurfaceResolver {
         assistant: Assistant,
         context: ToolInvocationContext,
     ): List<Tool> = localTools.getTools(
-        options = assistant.localTools,
+        // 默认组（向量检索）并进来：存储里不必写它，旧助手升级后照旧拿到 vector_*。
+        options = LocalToolGroups.effective(assistant.localTools),
         invocationContext = context,
         // P2-02 - the per-tool deny-list rides along with the option list it refines.
         disabledToolNames = assistant.disabledLocalTools,
+        workspaceId = assistant.workspaceId?.toString(),
     )
 
     /**
@@ -74,12 +158,14 @@ object ToolSurfaceResolver {
     ): List<Tool> = if (catalogued == null) {
         resolve(localTools, assistant, context)
     } else {
-        val partition = LocalToolGroupPolicy.partition(assistant.localTools)
+        val effective = LocalToolGroups.effective(assistant.localTools)
+        val partition = LocalToolGroupPolicy.partition(effective)
         catalogued(partition.catalogued)
         localTools.getTools(
             options = partition.direct,
             invocationContext = context,
             disabledToolNames = assistant.disabledLocalTools,
+            workspaceId = assistant.workspaceId?.toString(),
         )
     }
 

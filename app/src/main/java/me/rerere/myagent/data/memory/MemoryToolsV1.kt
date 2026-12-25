@@ -16,7 +16,7 @@ import me.rerere.ai.ui.UIMessagePart
 /**
  * 记忆引擎 v1 · 三工具（P2）。平移 omp memory-engine.js 的工具语义：
  *
- *  - memory_recall(query, layer?, k?)  → BM25 命中块（来源层/路径/行号/摘要）；零命中时给"弃权"提示
+ *  - memory_recall(query, layer?, k?)  → 混合检索命中块（向量召回 + BM25，按名次融合；来源层/路径/行号/摘要）；零命中时给"弃权"提示
  *  - memory_guide()                    → 自检段+记忆地图+会话目录（导航，不耗正文预算）
  *  - memory_write(file, content, mode) → 写 L3 文档（**需用户批准**，沿用 ColdMemoryTools 批准模式）
  *
@@ -28,6 +28,9 @@ object MemoryToolsV1 {
     private const val DEFAULT_K = 8
     private const val MAX_K = 20
 
+    /** BM25 候选池下限：多取这些条给融合留名次空间（向量侧同理，见 recall 里的 k*3）。 */
+    private const val VECTOR_CANDIDATE_FLOOR = 50
+
     /** 单次写入上限（字符）。 */
     private const val MEMORY_WRITE_MAX_CHARS = 8_000
 
@@ -38,19 +41,7 @@ object MemoryToolsV1 {
      * 凭证形状。命中即拒绝写入：记忆会自动注入回模型，密钥一旦入库就会反复回放给 provider
      * 和日志，这一层是唯一可靠的拦截点（写入前，落盘之前）。
      */
-    private val SECRET_SHAPES: List<Pair<String, Regex>> = listOf(
-        "private_key_block" to Regex("-----BEGIN [A-Z ]*PRIVATE KEY-----"),
-        "aws_access_key" to Regex("\\bAKIA[0-9A-Z]{16}\\b"),
-        "github_token" to Regex("\\bgh[pousr]_[A-Za-z0-9]{30,}\\b"),
-        "openai_style_key" to Regex("\\bsk-[A-Za-z0-9_\\-]{24,}\\b"),
-        "slack_token" to Regex("\\bxox[baprs]-[A-Za-z0-9\\-]{10,}\\b"),
-        "credential_assignment" to Regex(
-            "(?i)\\b(password|passwd|passphrase|api[_\\-]?key|secret|access[_\\-]?token)\\s*[:=]\\s*\\S{8,}"
-        ),
-    )
-
-    private fun findSecretShape(text: String): String? =
-        SECRET_SHAPES.firstOrNull { (_, regex) -> regex.containsMatchIn(text) }?.first
+    private fun findSecretShape(text: String): String? = SecretShapes.detect(text)
 
     fun build(
         json: Json,
@@ -94,13 +85,15 @@ object MemoryToolsV1 {
             Tool(
                 name = "memory_recall",
                 description = """
-                Search this assistant's persistent memory (L1 summary / L2 episode archive / L3 knowledge docs / L4 session catalog)
-                with BM25. Both the assistant's private layer and the shared layer (used by all assistants) are searched;
-                every hit is tagged with `scope=self` or `scope=shared`. Returns ranked hits with layer, file path, line number and a snippet.
+                Search this assistant's persistent memory (L1 summary / L2 episode archive / L3 knowledge docs / N skill notes / L4 session catalog).
+                Retrieval is hybrid: dense-vector recall over the same memory blocks (collection `memory:<scope>`,
+                fused with BM25 by reciprocal rank) plus keyword BM25. Both the assistant's private layer and the
+                shared layer (used by all assistants) are searched; every hit is tagged with `scope=self` or `scope=shared`.
+                Returns ranked hits with layer, file path, line number and a snippet.
 
                 Use it when the user refers to earlier work, a past decision, a preference, or anything you
-                would otherwise have to guess. Chinese and English both fine; use distinctive words
-                (identifiers, project names, ≥5-char CJK phrases) for best precision.
+                would otherwise have to guess. Chinese and English both fine; a paraphrase works now that
+                vector recall contributes candidates, but distinctive words still improve precision.
                 """.trimIndent(),
                 parameters = {
                     InputSchema.Obj(
@@ -112,9 +105,9 @@ object MemoryToolsV1 {
                             put("layer", buildJsonObject {
                                 put("type", "string")
                                 put("enum", buildJsonArray {
-                                    add("L1"); add("L2"); add("L3"); add("L4")
+                                    add("L1"); add("L2"); add("L3"); add("N"); add("L4")
                                 })
-                                put("description", "Optional layer filter (default: all layers)")
+                                put("description", "Optional layer filter (default: all layers); N = skill notes (reusable how-to notes the agent wrote itself)")
                             })
                             put("k", buildJsonObject {
                                 put("type", "integer")
@@ -133,7 +126,26 @@ object MemoryToolsV1 {
                     val k = (params["k"]?.jsonPrimitive?.intOrNull ?: DEFAULT_K).coerceIn(1, MAX_K)
                     val result = runCatching {
                         // P6：引擎级缓存索引（freshnessToken 命中时零重建）
-                        engine.index(readScopeIds).search(query, layer = layer, limit = k)
+                        val index = engine.index(readScopeIds)
+                        // 先把记忆文档增量同步进向量库（每轮限量）。首次建库会跨多轮完成，
+                        // 期间向量侧可能少几条——BM25 那一路始终是全量的。
+                        index.docs.groupBy { it.scopeId }.forEach { (scopeId, docs) ->
+                            if (scopeId.isNotBlank()) engine.syncVectorIndex(scopeId, docs)
+                        }
+                        // 先多取一圈候选，融合才有排序空间。
+                        val candidates = index.search(
+                            query,
+                            layer = layer,
+                            limit = maxOf(k, VECTOR_CANDIDATE_FLOOR),
+                        )
+                        // 真正的稠密召回：与 BM25 独立产生候选，不是拿 BM25 结果重排。
+                        val vector = engine.vectorRecallIfEnabled(query, readScopeIds, layer, k * 3)
+                        if (vector.isEmpty()) {
+                            // 向量库还空 / 编码器不可用：退回原语义（BM25 + 可选重排）。
+                            engine.rerankIfEnabled(query, candidates, k)
+                        } else {
+                            MemoryFusion.fuse(candidates, vector, k)
+                        }
                     }.getOrElse { e ->
                         return@Tool listOf(
                             UIMessagePart.Text("memory_recall: index unavailable (${e.javaClass.simpleName}); falling back to memory_guide().")
@@ -161,11 +173,12 @@ object MemoryToolsV1 {
                                 val s = engine.store(sid).stats(sid)
                                 appendLine(
                                     "[$label] episodes(L2): ${s.episodeCount} (${s.unlearnedCount} unlearned) | " +
-                                        "docs(L3): ${s.docsCount} | sessions(L4): ${s.sessionCount} | L1 chars: ${s.l1Chars}"
+                                        "docs(L3): ${s.docsCount} | notes(N): ${engine.store(sid).listNoteFiles(sid).size} | sessions(L4): ${s.sessionCount} | L1 chars: ${s.l1Chars}"
                                 )
                             }
                             appendLine()
-                            appendLine("Layers: L1_summary.md (auto-injected) | episodes/YYYY-MM.jsonl (verbatim archive) | docs/*.md (knowledge) | sessions_index.json (session catalog)")
+                            appendLine("Layers: L1_summary.md (auto-injected) | episodes/YYYY-MM.jsonl (verbatim archive) | docs/*.md (knowledge) | notes/*.md (skill notes, layer=N) | sessions_index.json (session catalog)")
+                            appendLine("Vector recall: ${engine.embeddingStatus()}")
                             appendLine("Scopes: self = this assistant only | shared = every assistant (write with memory_write(..., scope=\"shared\"))")
                             appendLine()
                             val selfId = readScopeIds.firstOrNull { it != me.rerere.myagent.data.memory.AssistantMemoryStore.GLOBAL_SCOPE_ID }
@@ -312,6 +325,79 @@ object MemoryToolsV1 {
                         "memory_write: ok scope=$scopeParam file=docs/$name mode=$mode bytes=${next.toByteArray(Charsets.UTF_8).size}"
                     }.getOrElse { "memory_write: failed (${it.message})" }
                     listOf(UIMessagePart.Text(result))
+                },
+            ),
+            Tool(
+                name = "behavior_recall",
+                description = """
+                Recall what you or the user actually DID before — not what was said.
+
+                Covers: tool calls you made (name, key argument, success/failure), settings the user
+                changed (which key, old → new), and pages they visited. Newest first.
+
+                Use it when the task depends on prior actions ("我上次改的那个文件", "之前那轮你跑了什么命令").
+                The 3 most recent behaviors are already injected into every turn; this tool goes deeper.
+                Read-only.
+                """.trimIndent(),
+                parameters = {
+                    InputSchema.Obj(
+                        properties = buildJsonObject {
+                            put("query", buildJsonObject {
+                                put("type", "string")
+                                put("description", "Keywords matched against action / target / detail (empty = latest)")
+                            })
+                            put("source", buildJsonObject {
+                                put("type", "string")
+                                put("enum", buildJsonArray { add("agent"); add("ui") })
+                                put("description", "agent = your tool calls, ui = the user's settings/page actions")
+                            })
+                            put("since_days", buildJsonObject {
+                                put("type", "integer")
+                                put("description", "Only behaviors newer than N days (optional)")
+                            })
+                            put("k", buildJsonObject {
+                                put("type", "integer")
+                                put("description", "Max results, 1-30 (default 10)")
+                            })
+                        },
+                        required = emptyList()
+                    )
+                },
+                needsApproval = { false },
+                execute = {
+                    val params = it.jsonObject
+                    val query = params["query"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                    val source = params["source"]?.jsonPrimitive?.contentOrNull
+                    val sinceDays = params["since_days"]?.jsonPrimitive?.contentOrNull?.toIntOrNull()
+                    val k = (params["k"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: 10).coerceIn(1, 30)
+                    val hits = runCatching {
+                        engine.searchBehaviors(
+                            assistant = assistant,
+                            query = query,
+                            limit = (k * 2).coerceAtMost(60),
+                            sinceDays = sinceDays,
+                        )
+                    }.getOrElse { e ->
+                        return@Tool listOf(
+                            UIMessagePart.Text("behavior_recall: unavailable (${e.javaClass.simpleName})")
+                        )
+                    }
+                    val filtered = if (source == "agent" || source == "ui") {
+                        hits.filter { it.event.source == source }
+                    } else {
+                        hits
+                    }.take(k)
+                    if (filtered.isEmpty()) {
+                        val hint = if (query.isBlank()) "" else " for '$query'"
+                        return@Tool listOf(UIMessagePart.Text("behavior_recall: no matching behaviors$hint"))
+                    }
+                    val text = buildString {
+                        appendLine("=== Behaviors (${filtered.size}) ===")
+                        filtered.forEach { appendLine(me.rerere.myagent.data.behavior.BehaviorPrompt.detailLine(it)) }
+                        appendLine()
+                        appendLine("Remove a wrong entry from the assistant's memory page (行为 tab).")
+                    }
+                    listOf(UIMessagePart.Text(text))
                 },
             ),
         )

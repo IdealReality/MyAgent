@@ -94,4 +94,51 @@ class OrchestrationBudgetTest {
     fun `remaining is clamped at zero over the budget`() {
         assertEquals(0L, OrchestrationBudget.remaining(usedTokens = 1_200L, budget = 1_000L))
     }
+
+    // ---- usedPercent: floor to an integer, null without a positive ceiling -----------------
+
+    @Test
+    fun `used percent is null without a budget`() {
+        assertNull(OrchestrationBudget.usedPercent(usedTokens = 10L, budget = null))
+    }
+
+    @Test
+    fun `used percent is null for a zero budget`() {
+        assertNull(OrchestrationBudget.usedPercent(usedTokens = 0L, budget = 0L))
+    }
+
+    @Test
+    fun `used percent floors instead of rounding up`() {
+        // 79 of 100 stays 79% — the warning line must not fire one token early.
+        assertEquals(79, OrchestrationBudget.usedPercent(usedTokens = 79L, budget = 100L))
+        assertEquals(80, OrchestrationBudget.usedPercent(usedTokens = 80L, budget = 100L))
+    }
+
+    @Test
+    fun `used percent can exceed one hundred`() {
+        assertEquals(150, OrchestrationBudget.usedPercent(usedTokens = 1_500L, budget = 1_000L))
+    }
+
+    // ---- nearLimit: 80% advisory only, never at or above the refusal point -----------------
+
+    @Test
+    fun `near limit is false below eighty percent`() {
+        assertFalse(OrchestrationBudget.nearLimit(usedTokens = 799L, budget = 1_000L))
+    }
+
+    @Test
+    fun `near limit is true from eighty percent`() {
+        assertTrue(OrchestrationBudget.nearLimit(usedTokens = 800L, budget = 1_000L))
+    }
+
+    @Test
+    fun `near limit is false once the ceiling is reached`() {
+        // At 100% the gate refuses; that state is rendered as exceeded (error), not warning.
+        assertFalse(OrchestrationBudget.nearLimit(usedTokens = 1_000L, budget = 1_000L))
+    }
+
+    @Test
+    fun `near limit is false without a budget`() {
+        assertFalse(OrchestrationBudget.nearLimit(usedTokens = 10L, budget = null))
+    }
 }

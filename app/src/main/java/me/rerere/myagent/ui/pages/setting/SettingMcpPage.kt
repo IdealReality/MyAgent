@@ -413,7 +413,7 @@ private fun McpServerItem(
                             onClick = { mcpManager.startAuthorization(item, context) },
                             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
                         ) {
-                            Text("OAuth 授权")
+                            Text(stringResource(R.string.setting_mcp_page_oauth_authorize))
                         }
                     }
                     if (status == McpStatus.Authorizing) {
@@ -425,7 +425,7 @@ private fun McpServerItem(
                             onClick = { mcpManager.cancelAuthorization(item) },
                             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
                         ) {
-                            Text("取消授权")
+                            Text(stringResource(R.string.setting_mcp_page_oauth_cancel))
                         }
                     }
                 }
@@ -743,20 +743,20 @@ private fun McpCommonOptionsConfigure(
             HorizontalDivider()
 
             FormItem(
-                label = { Text("SSH 主机") },
-                description = { Text("填「设置 → SSH 主机」里保存的名字；认证走该主机的密钥/密码。") },
+                label = { Text(stringResource(R.string.setting_mcp_page_ssh_host)) },
+                description = { Text(stringResource(R.string.setting_mcp_page_ssh_host_desc)) },
             ) {
                 OutlinedTextField(
                     value = config.sshHost,
                     onValueChange = { update(config.copy(sshHost = it.trim())) },
-                    label = { Text("已保存主机名") },
+                    label = { Text(stringResource(R.string.setting_mcp_page_ssh_host_saved_label)) },
                     modifier = Modifier.fillMaxWidth(),
                 )
             }
 
             FormItem(
-                label = { Text("远端命令") },
-                description = { Text("远端进程必须在标准 stdin/stdout 上说 MCP，例如 node .../stdio.mjs --prefix omp --agent omp。") },
+                label = { Text(stringResource(R.string.setting_mcp_page_remote_command)) },
+                description = { Text(stringResource(R.string.setting_mcp_page_remote_command_desc)) },
             ) {
                 OutlinedTextField(
                     value = config.command,
@@ -768,8 +768,8 @@ private fun McpCommonOptionsConfigure(
             }
 
             FormItem(
-                label = { Text("远端工作目录") },
-                description = { Text("可选。posix 远端会先 cd 进去；Windows 远端忽略此项。") },
+                label = { Text(stringResource(R.string.setting_mcp_page_remote_workdir)) },
+                description = { Text(stringResource(R.string.setting_mcp_page_remote_workdir_desc)) },
             ) {
                 OutlinedTextField(
                     value = config.root.orEmpty(),
@@ -783,7 +783,7 @@ private fun McpCommonOptionsConfigure(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("远端是 Windows（按 cmd.exe 语义下发命令）")
+                Text(stringResource(R.string.setting_mcp_page_remote_windows))
                 Spacer(Modifier.weight(1f))
                 Switch(
                     checked = config.windowsShell,

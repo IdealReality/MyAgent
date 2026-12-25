@@ -300,15 +300,39 @@ class PluginStore(
 
     // ---------------------------------------------------------------- key/value
 
-    fun kvGet(pluginId: String, key: String): String? = synchronized(lock) {
-        readKv(pluginId)[key]
+    fun kvGet(pluginId: String, key: String, namespace: String? = null): String? = synchronized(lock) {
+        readKv(pluginId)[PluginKvScope.key(namespace, key)]
     }
 
-    fun kvSet(pluginId: String, key: String, value: String) = synchronized(lock) {
+    fun kvSet(pluginId: String, key: String, value: String, namespace: String? = null) = synchronized(lock) {
         val all = readKv(pluginId).toMutableMap()
-        all[key] = value
+        all[PluginKvScope.key(namespace, key)] = value
         kvDir.mkdirs()
         writeAtomically(File(kvDir, "$pluginId.json"), json.encodeToString(kvSerializer, all))
+    }
+
+    /**
+     * 把「未分区」的旧键一次性归到 [namespace]，返回迁移条数。
+     *
+     * 迁移规则是「第一个来认领的助手拿走」：旧数据本来就只有一份，不可能凭空复制给每个
+     * 助手（那等于保留串台）。逐键判断——目标分区里已经有同名键时保留分区值、旧键留给下
+     * 一个助手认领；因此可重复调用，且不会覆盖任何已被认领的数据。
+     */
+    fun adoptUnscopedKv(pluginId: String, namespace: String): Int = synchronized(lock) {
+        if (namespace.isBlank()) return 0
+        val all = readKv(pluginId).toMutableMap()
+        val prefix = "$namespace${PluginKvScope.SEPARATOR}"
+        val legacy = all.keys.filter { key ->
+            PluginKvScope.SEPARATOR !in key && "$prefix$key" !in all
+        }
+        if (legacy.isEmpty()) return 0
+        legacy.forEach { key ->
+            all["$prefix$key"] = all.getValue(key)
+            all.remove(key)
+        }
+        kvDir.mkdirs()
+        writeAtomically(File(kvDir, "$pluginId.json"), json.encodeToString(kvSerializer, all))
+        legacy.size
     }
 
     private fun readKv(pluginId: String): Map<String, String> = runCatching {

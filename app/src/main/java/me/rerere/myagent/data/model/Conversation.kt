@@ -18,6 +18,14 @@ data class Conversation(
     val assistantId: Uuid,
     val title: String = "",
     val messageNodes: List<MessageNode>,
+    /**
+     * 同桌/群聊的其他参与者。空列表 = 单助手会话（老数据全是空，行为不变）。
+     *
+     * 第一个元素不特殊：发言顺序由 [me.rerere.myagent.service.ChatService] 决定
+     * （用户 @ 指定，否则在上一位发言者之后轮转）。当前发言者的消息在
+     * [me.rerere.ai.ui.UIMessage.authorAssistantId] 里。
+     */
+    val participantIds: List<Uuid> = emptyList(),
     val chatSuggestions: List<String> = emptyList(),
     val isPinned: Boolean = false,
     @Serializable(with = InstantSerializer::class)

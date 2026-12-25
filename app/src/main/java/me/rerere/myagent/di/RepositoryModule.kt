@@ -20,7 +20,7 @@ import java.io.File
 
 val repositoryModule = module {
     single {
-        ConversationRepository(get(), get(), get(), get(), get(), get(), get())
+        ConversationRepository(get(), get(), get(), get(), get(), get(), get(), get())
     }
 
     single {
@@ -63,6 +63,15 @@ val repositoryModule = module {
                 WorkspaceBindMount(
                     source = File(context.filesDir, FileFolders.UPLOAD).apply { mkdirs() },
                     target = "/upload",
+                ),
+                // 应用自己的 Room 库目录（my_agent + -wal/-shm）。挂进 rootfs 后
+                // workspace_shell 可以直接 `sqlite3 /app-db/my_agent 'SELECT ...'`，
+                // 也能用 workspace_read_file 读 `/app-db/*`。
+                // PRoot 的 -b 没有只读语义，所以这条路径是可写的：只读约定由
+                // WorkspaceReminderTransformer 的提示词约束，写入前先拷到 /workspace。
+                WorkspaceBindMount(
+                    source = File(context.applicationInfo.dataDir, "databases").apply { mkdirs() },
+                    target = "/app-db",
                 ),
             ),
         )

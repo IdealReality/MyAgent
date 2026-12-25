@@ -89,7 +89,6 @@ object SubAgentSurface {
             definition.localTools != null ||
                 definition.disabledLocalTools != null ||
                 definition.mcpServers != null ||
-                definition.skills != null ||
                 // A slug is only a surface when it normalises to a usable namespace: a blank or
                 // otherwise unusable value leaves `coldMemoryDir` on the parent's, so claiming a
                 // surface for it would derive a child that differs in nothing.

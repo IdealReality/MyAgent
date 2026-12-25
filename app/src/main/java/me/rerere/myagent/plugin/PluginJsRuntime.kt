@@ -31,6 +31,11 @@ interface PluginExecutor {
         manifest: PluginManifest,
         toolName: String,
         argsJson: String,
+        /**
+         * KV 分区（见 [PluginKvScope]）。null = 未分区，旧行为。
+         * 跑团这类「一个助手一份状态」的插件靠它把角色卡/场景隔离开。
+         */
+        namespace: String? = null,
     ): PluginInvocation
 
     /**
@@ -44,6 +49,7 @@ interface PluginExecutor {
         manifest: PluginManifest,
         hookName: String,
         argsJson: String,
+        namespace: String? = null,
     ): PluginInvocation = PluginInvocation(ok = false, error = "hooks are not supported by this executor")
 
     /**
@@ -57,6 +63,7 @@ interface PluginExecutor {
         manifest: PluginManifest,
         actionName: String,
         argsJson: String,
+        namespace: String? = null,
     ): PluginInvocation = PluginInvocation(ok = false, error = "actions are not supported by this executor")
 }
 
@@ -202,7 +209,8 @@ class PluginJsRuntime(
         manifest: PluginManifest,
         toolName: String,
         argsJson: String,
-    ): PluginInvocation = run(dir, manifest, toolName = toolName, argsJson = argsJson)
+        namespace: String?,
+    ): PluginInvocation = run(dir, manifest, toolName = toolName, argsJson = argsJson, namespace = namespace)
 
     /**
      * Runs a hook the plugin registered with `plugin.hook(name, fn)`.
@@ -215,7 +223,8 @@ class PluginJsRuntime(
         manifest: PluginManifest,
         hookName: String,
         argsJson: String,
-    ): PluginInvocation = run(dir, manifest, toolName = null, argsJson = argsJson, hookName = hookName)
+        namespace: String?,
+    ): PluginInvocation = run(dir, manifest, toolName = null, argsJson = argsJson, hookName = hookName, namespace = namespace)
 
     /**
      * Runs an action the plugin registered with `plugin.action(name, fn)`.
@@ -228,7 +237,8 @@ class PluginJsRuntime(
         manifest: PluginManifest,
         actionName: String,
         argsJson: String,
-    ): PluginInvocation = run(dir, manifest, toolName = null, argsJson = argsJson, actionName = actionName)
+        namespace: String?,
+    ): PluginInvocation = run(dir, manifest, toolName = null, argsJson = argsJson, actionName = actionName, namespace = namespace)
 
     private suspend fun run(
         dir: File,
@@ -237,6 +247,7 @@ class PluginJsRuntime(
         argsJson: String,
         hookName: String? = null,
         actionName: String? = null,
+        namespace: String? = null,
     ): PluginInvocation {
         val entry = File(dir, manifest.entry)
         if (!entry.isFile) {
@@ -262,7 +273,7 @@ class PluginJsRuntime(
                     override fun warn(info: String?) { addLog(logs, "WARN", info) }
                     override fun error(info: String?) { addLog(logs, "ERROR", info) }
                 })
-                installHostBridge(context, manifest, logs)
+                installHostBridge(context, manifest, logs, namespace)
                 context.evaluate(PRELUDE, "omp-plugin-prelude.js")
                 context.evaluate(entrySource, manifest.entry)
 
@@ -416,7 +427,12 @@ class PluginJsRuntime(
         )
     }
 
-    private fun installHostBridge(context: QuickJSContext, manifest: PluginManifest, logs: MutableList<String>) {
+    private fun installHostBridge(
+        context: QuickJSContext,
+        manifest: PluginManifest,
+        logs: MutableList<String>,
+        namespace: String? = null,
+    ) {
         val permissions = manifest.permissions.filter { it in PluginPermissions.ALL }.toSet()
         val global = context.getGlobalObject()
 
@@ -429,7 +445,7 @@ class PluginJsRuntime(
             if (PluginPermissions.STORAGE !in permissions) {
                 hostError("plugin '${manifest.id}' did not declare the 'storage' permission")
             } else {
-                store.kvGet(manifest.id, args.firstOrNull()?.toString().orEmpty())
+                store.kvGet(manifest.id, args.firstOrNull()?.toString().orEmpty(), namespace)
             }
         })
 
@@ -441,6 +457,7 @@ class PluginJsRuntime(
                     manifest.id,
                     args.getOrNull(0)?.toString().orEmpty(),
                     args.getOrNull(1)?.toString().orEmpty(),
+                    namespace,
                 )
                 null
             }

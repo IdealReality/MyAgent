@@ -61,8 +61,8 @@ object ImportedDatabaseReconciler {
      * newer *shared* conversation columns were added) or this reconciliation will silently stop
      * matching. `internal` so a JVM test can assert these stay in sync with the schema export.
      */
-    internal const val EXPECTED_VERSION = 33
-    internal const val EXPECTED_IDENTITY_HASH = "d86162193e81a416c30bb6608f40b22a"
+    internal const val EXPECTED_VERSION = 35
+    internal const val EXPECTED_IDENTITY_HASH = "c7c328c2c2a6f6c642545f48c6f3a9a2"
 
     /**
      * Columns that a restored file must already have for its shared schema to be considered
@@ -94,7 +94,7 @@ object ImportedDatabaseReconciler {
     private val FORK_ONLY_DDL: List<String> = listOf(
         "CREATE TABLE IF NOT EXISTS `scheduled_jobs` (`id` TEXT NOT NULL, `name` TEXT NOT NULL, `prompt` TEXT, `assistantId` TEXT NOT NULL, `scheduleType` TEXT NOT NULL, `atUnixMs` INTEGER, `intervalSeconds` INTEGER, `enabled` INTEGER NOT NULL, `createdAtMs` INTEGER NOT NULL, `lastRunAtMs` INTEGER, `nextRunAtMs` INTEGER, `mode` TEXT NOT NULL DEFAULT 'llm', `actionsJson` TEXT, `cronExpression` TEXT, `timezone` TEXT, `startAtUnixMs` INTEGER, `endAtUnixMs` INTEGER, `maxRuns` INTEGER, `runsSoFar` INTEGER NOT NULL DEFAULT 0, `catchup` TEXT NOT NULL DEFAULT 'fire_once', `description` TEXT, `tags` TEXT, PRIMARY KEY(`id`))",
         "CREATE TABLE IF NOT EXISTS `scheduled_job_runs` (`id` TEXT NOT NULL, `jobId` TEXT NOT NULL, `mode` TEXT NOT NULL, `scheduledAtMs` INTEGER NOT NULL, `startedAtMs` INTEGER NOT NULL, `finishedAtMs` INTEGER, `outcome` TEXT NOT NULL, `conversationId` TEXT, `errorMessage` TEXT, PRIMARY KEY(`id`))",
-        "CREATE TABLE IF NOT EXISTS `ssh_hosts` (`name` TEXT NOT NULL, `host` TEXT NOT NULL, `port` INTEGER NOT NULL, `user` TEXT NOT NULL, `password` TEXT, `privateKey` TEXT, `passphrase` TEXT, `createdAtMs` INTEGER NOT NULL, PRIMARY KEY(`name`))",
+        "CREATE TABLE IF NOT EXISTS `ssh_hosts` (`name` TEXT NOT NULL, `host` TEXT NOT NULL, `port` INTEGER NOT NULL, `user` TEXT NOT NULL, `password` TEXT, `privateKey` TEXT, `passphrase` TEXT, `webTerminalUrl` TEXT, `createdAtMs` INTEGER NOT NULL, PRIMARY KEY(`name`))",
         "CREATE TABLE IF NOT EXISTS `telegram_chats` (`chatId` INTEGER NOT NULL, `conversationId` TEXT NOT NULL, `createdAtMs` INTEGER NOT NULL, `lastMessageAtMs` INTEGER NOT NULL, PRIMARY KEY(`chatId`))",
         "CREATE TABLE IF NOT EXISTS `workflows` (`id` TEXT NOT NULL, `name` TEXT NOT NULL, `description` TEXT, `enabled` INTEGER NOT NULL DEFAULT 1, `definitionJson` TEXT NOT NULL, `createdAtMs` INTEGER NOT NULL, `updatedAtMs` INTEGER NOT NULL, `lastRunAtMs` INTEGER, `lastRunStatus` TEXT, `lastRunError` TEXT, `runsTodayCount` INTEGER NOT NULL DEFAULT 0, `runsTodayDate` TEXT NOT NULL DEFAULT '', PRIMARY KEY(`id`))",
         "CREATE TABLE IF NOT EXISTS `workflow_runs` (`rowId` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `workflowId` TEXT NOT NULL, `firedAtMs` INTEGER NOT NULL, `status` TEXT NOT NULL, `durationMs` INTEGER NOT NULL, `errorMessage` TEXT)",
@@ -104,6 +104,12 @@ object ImportedDatabaseReconciler {
         "CREATE INDEX IF NOT EXISTS `idx_runs_kind_dom` ON `agent_runs` (`kind`, `domain_id`)",
         "CREATE INDEX IF NOT EXISTS `idx_runs_parent` ON `agent_runs` (`parent_run_id`)",
         "CREATE INDEX IF NOT EXISTS `idx_runs_updated_at` ON `agent_runs` (`updated_at_ms`)",
+        // v34: 向量库表。导入的备份里不存在，必须在这里补建，否则跳到 34 后 vector_* 工具
+        // 会报 "no such table: vector_chunk"。DDL 与 Room 生成的一致（含 3 个索引）。
+        "CREATE TABLE IF NOT EXISTS `vector_chunk` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `collection` TEXT NOT NULL, `source` TEXT NOT NULL, `source_kind` TEXT NOT NULL, `chunk_index` INTEGER NOT NULL, `title` TEXT NOT NULL, `text` TEXT NOT NULL, `embedding` BLOB NOT NULL, `dim` INTEGER NOT NULL, `model` TEXT NOT NULL, `created_at` INTEGER NOT NULL)",
+        "CREATE INDEX IF NOT EXISTS `index_vector_chunk_collection` ON `vector_chunk` (`collection`)",
+        "CREATE INDEX IF NOT EXISTS `index_vector_chunk_collection_source` ON `vector_chunk` (`collection`, `source`)",
+        "CREATE INDEX IF NOT EXISTS `index_vector_chunk_collection_model_dim` ON `vector_chunk` (`collection`, `model`, `dim`)",
         // v33: 虚拟环境表。导入的备份里不存在，必须在这里补建，否则跳到 33 后没有这张表
         "CREATE TABLE IF NOT EXISTS `vm_instances` (`id` TEXT NOT NULL, `workspace_id` TEXT NOT NULL, `image_id` TEXT NOT NULL, `name` TEXT NOT NULL, `state` TEXT NOT NULL, `image_name` TEXT NOT NULL, `root_mode` TEXT NOT NULL DEFAULT 'ADB_ROOT', `adb_port` INTEGER NOT NULL DEFAULT 5555, `vnc_port` INTEGER NOT NULL DEFAULT 5900, `last_error` TEXT, `background_id` TEXT, `created_at` INTEGER NOT NULL, `updated_at` INTEGER NOT NULL, PRIMARY KEY(`id`))",
         "CREATE INDEX IF NOT EXISTS `index_vm_instances_workspace_id` ON `vm_instances` (`workspace_id`)",
@@ -186,6 +192,15 @@ object ImportedDatabaseReconciler {
                                 "ALTER TABLE `ConversationEntity` ADD COLUMN `chat_model_id` TEXT NOT NULL DEFAULT ''"
                             )
                         }
+                        // v35 adds participant_ids through an auto-migration that also never
+                        // runs on this stamp-straight-to-current path. Same failure shape as
+                        // chat_model_id: Room opens fine, then the first conversation read dies
+                        // on "no such column: participant_ids".
+                        if (!hasColumn(db, "ConversationEntity", "participant_ids")) {
+                            db.execSQL(
+                                "ALTER TABLE `ConversationEntity` ADD COLUMN `participant_ids` TEXT NOT NULL DEFAULT '[]'"
+                            )
+                        }
                         // A restored file without a `workspaces` table (pre-2.3 upstream) has
                         // nothing to add this column to; running the ALTER would fail and roll
                         // back the whole transaction, so only attempt it when the table exists.
@@ -194,6 +209,16 @@ object ImportedDatabaseReconciler {
                         ) {
                             db.execSQL(SHELL_COMPATIBILITY_MODE_DDL)
                         }
+                        // v32 adds `webTerminalUrl` to ssh_hosts through an auto-migration that
+                        // does not run on this "stamp straight to current" path. A fork backup
+                        // from v31 or older already has the table, so the CREATE above is a
+                        // no-op and the column must be added explicitly: without it the restore
+                        // looks fine until the first ssh_hosts read fails with
+                        // "no such column: webTerminalUrl" (Room does not verify columns).
+                        sshHostsWebTerminalUrlAlter(
+                            hasTable = tableExists(db, "ssh_hosts"),
+                            hasColumn = hasColumn(db, "ssh_hosts", "webTerminalUrl"),
+                        )?.let(db::execSQL)
                         // No migration should run: the file is either already stamped at the
                         // fork's version, or it is an upstream file whose shared schema already
                         // matches it. Point Room's identity row and user_version at the fork so
@@ -224,6 +249,18 @@ object ImportedDatabaseReconciler {
             Log.w(TAG, "reconcile: failed to reconcile imported db", t)
         }
     }
+
+    /**
+     * The ALTER that brings a pre-v32 `ssh_hosts` table up to the current entity, or null when
+     * there is nothing to do (no table yet — the CREATE covers it — or the column already
+     * exists).
+     *
+     * Kept pure so the "when do we backfill" branch is testable on the JVM. The JVM suite still
+     * asserts the DDL itself carries `webTerminalUrl`, which catches the other half of the bug:
+     * a fresh table created without the column.
+     */
+    internal fun sshHostsWebTerminalUrlAlter(hasTable: Boolean, hasColumn: Boolean): String? =
+        if (hasTable && !hasColumn) "ALTER TABLE `ssh_hosts` ADD COLUMN `webTerminalUrl` TEXT" else null
 
     /** True if [table] exists and has a column named [column]. Best-effort; false on error. */
     private fun hasColumn(db: SQLiteDatabase, table: String, column: String): Boolean {

@@ -544,7 +544,7 @@ private fun StepASRConfiguration(
                 onValueChange(setting.copy(hotwords = list))
             },
             modifier = Modifier.fillMaxWidth(),
-            placeholder = { Text("热词1, 热词2, 热词3") }
+            placeholder = { Text(stringResource(R.string.setting_asr_configure_hotwords_placeholder)) }
         )
     }
 }
@@ -556,7 +556,7 @@ private fun DashScopeStreamingASRConfiguration(
 ) {
     FormItem(
         label = { Text(stringResource(R.string.setting_asr_configure_api_key)) },
-        description = { Text("阿里云百炼 API Key (sk-...)，需已开通 qwen-audio-3.x-asr-flash-streaming 服务。") }
+        description = { Text(stringResource(R.string.setting_asr_configure_dashscope_key_desc)) }
     ) {
         OutlinedTextField(
             value = setting.apiKey,
@@ -568,7 +568,7 @@ private fun DashScopeStreamingASRConfiguration(
 
     FormItem(
         label = { Text(stringResource(R.string.setting_asr_configure_websocket_url)) },
-        description = { Text("百炼实时语音识别 WebSocket 端点 (…/api-ws/v1/inference)。") }
+        description = { Text(stringResource(R.string.setting_asr_configure_dashscope_ws_desc)) }
     ) {
         OutlinedTextField(
             value = setting.websocketUrl,
@@ -619,8 +619,8 @@ private fun DashScopeStreamingASRConfiguration(
     }
 
     FormItem(
-        label = { Text("保留方言") },
-        description = { Text("仅 qwen-audio-3.1-asr-flash-streaming 支持：开启后保留方言表达，否则转写为普通话。") }
+        label = { Text(stringResource(R.string.setting_asr_configure_keep_dialect)) },
+        description = { Text(stringResource(R.string.setting_asr_configure_keep_dialect_desc)) }
     ) {
         androidx.compose.material3.Switch(
             checked = setting.keepDialect,

@@ -28,6 +28,9 @@ class SystemTTSProvider : TTSProvider<TTSProviderSetting.SystemTTS> {
     ): Flow<AudioChunk> = flow {
         val audioData = suspendCancellableCoroutine<ByteArray> { continuation ->
             var tts: TextToSpeech? = null
+            // Set inside the init listener, read by the cancellation handler below so a cancelled
+            // synthesis does not leave its half-written file behind.
+            var pendingFile: File? = null
             val listener = TextToSpeech.OnInitListener { status ->
                 if (status == TextToSpeech.SUCCESS) {
                     val ttsInstance = tts ?: error("TextToSpeech instance is null")
@@ -46,11 +49,14 @@ class SystemTTSProvider : TTSProvider<TTSProviderSetting.SystemTTS> {
                 ttsInstance.setSpeechRate(providerSetting.speechRate)
                 ttsInstance.setPitch(providerSetting.pitch)
 
-                // Create temporary file for audio output using temp directory like MyAgentApp
+                // Create temporary file for audio output using temp directory like MyAgentApp.
+                // Named after the utterance, not a millisecond timestamp: prefetching synthesises
+                // the next sentence on a second IO thread, so two chunks could share a file name
+                // and overwrite each other's audio.
                 val tempDir = context.appTempFolder
-                val audioFile = File(tempDir, "tts_${System.currentTimeMillis()}.wav")
-
                 val utteranceId = UUID.randomUUID().toString()
+                val audioFile = File(tempDir, "tts_$utteranceId.wav")
+                pendingFile = audioFile
 
                 ttsInstance.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                     override fun onStart(utteranceId: String?) {
@@ -111,6 +117,8 @@ class SystemTTSProvider : TTSProvider<TTSProviderSetting.SystemTTS> {
 
         continuation.invokeOnCancellation {
             tts.shutdown()
+            // The engine may already have written part of it; nothing will ever read the file now.
+            runCatching { pendingFile?.delete() }
         }
     }
 

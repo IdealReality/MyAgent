@@ -96,6 +96,7 @@ object ToolUIRegistry {
         GetTimeInfoToolUI,
         ClipboardToolUI,
         CanvasToolUI,
+        TrpgDiceToolUI,
         TextToSpeechToolUI,
         GetScreenTimeToolUI,
         CalendarQueryToolUI,

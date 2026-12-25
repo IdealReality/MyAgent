@@ -57,8 +57,15 @@ class ResponseApiRequestMessageTest {
     private fun invokeBuildMessages(
         messages: List<UIMessage>,
         supportInputModalities: List<Modality> = listOf(Modality.TEXT, Modality.IMAGE),
+        includeHistoryReasoning: Boolean = true,
+        historyReasoningTurns: Int? = null,
     ): JsonArray {
-        return api.buildMessages(messages, supportInputModalities)
+        return api.buildMessages(
+            messages,
+            includeHistoryReasoning = includeHistoryReasoning,
+            historyReasoningTurns = historyReasoningTurns,
+            supportInputModalities = supportInputModalities,
+        )
     }
 
     private fun invokeBuildRequestBody(
@@ -378,6 +385,68 @@ class ResponseApiRequestMessageTest {
         assertFalse(reasoningItem.containsKey("encrypted_content"))
     }
 
+    private fun reasoningAssistant(id: String, text: String) = UIMessage(
+        role = MessageRole.ASSISTANT,
+        parts = listOf(
+            UIMessagePart.Reasoning(
+                reasoning = "think $id",
+                metadata = OpenAIReasoningMetadata(
+                    reasoningId = "rs_$id",
+                    encryptedContent = "enc$id",
+                ).toMetadata(),
+                reasoningType = ReasoningType.REASONING_TEXT,
+            ),
+            UIMessagePart.Text(text),
+        ),
+    )
+
+    @Test
+    fun `disabling history reasoning drops every reasoning item`() {
+        // useResponseApi=true used to ignore the setting entirely and keep sending every
+        // encrypted reasoning block; both protocols now share the same rule.
+        val items = invokeBuildMessages(
+            listOf(reasoningAssistant("1", "answer")),
+            includeHistoryReasoning = false,
+        )
+
+        assertTrue(items.none { it.jsonObject["type"]?.jsonPrimitive?.content == "reasoning" })
+        assertEquals(
+            "answer",
+            items.single().jsonObject["content"]?.jsonPrimitive?.content,
+        )
+    }
+
+    @Test
+    fun `disabling history reasoning removes a reasoning-only message entirely`() {
+        val reasoningOnly = UIMessage(
+            role = MessageRole.ASSISTANT,
+            parts = listOf(
+                UIMessagePart.Reasoning(
+                    reasoning = "think",
+                    metadata = OpenAIReasoningMetadata(
+                        reasoningId = "rs_1",
+                        encryptedContent = "enc",
+                    ).toMetadata(),
+                    reasoningType = ReasoningType.REASONING_TEXT,
+                ),
+            ),
+        )
+
+        assertEquals(1, invokeBuildMessages(listOf(reasoningOnly)).size)
+        assertEquals(0, invokeBuildMessages(listOf(reasoningOnly), includeHistoryReasoning = false).size)
+    }
+
+    @Test
+    fun `historyReasoningTurns keeps only the newest turns`() {
+        val items = invokeBuildMessages(
+            listOf(reasoningAssistant("1", "first"), reasoningAssistant("2", "second")),
+            historyReasoningTurns = 1,
+        )
+
+        val reasoningIds = items.mapNotNull { it.jsonObject["id"]?.jsonPrimitive?.content }
+        assertEquals(listOf("rs_2"), reasoningIds)
+    }
+
     @Test
     fun `volc response api should not include reasoning summary`() {
         val providerSetting = ProviderSetting.OpenAI(
@@ -668,6 +737,17 @@ class ResponseApiRequestMessageTest {
         assertEquals(1, tools?.size)
         assertEquals("function", tools!![0].jsonObject["type"]?.jsonPrimitive?.content)
         assertEquals("get_weather", tools[0].jsonObject["name"]?.jsonPrimitive?.content)
+    }
+
+    @Test
+    fun `function tools should disable strict mode so optional fields stay optional`() {
+        val requestBody = invokeBuildRequestBody(
+            providerSetting = ProviderSetting.OpenAI(baseUrl = "https://api.openai.com/v1"),
+            params = createToolParams(tools = listOf(createFunctionTool("get_weather")))
+        )
+
+        val tool = requestBody["tools"]!!.jsonArray[0].jsonObject
+        assertEquals("false", tool["strict"]?.jsonPrimitive?.content)
     }
 
     @Test

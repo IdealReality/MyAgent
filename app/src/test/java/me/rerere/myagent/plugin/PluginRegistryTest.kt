@@ -55,6 +55,7 @@ class PluginRegistryTest {
             manifest: PluginManifest,
             toolName: String,
             argsJson: String,
+            namespace: String?,
         ): PluginInvocation {
             invoked += toolName
             return nextResult
@@ -65,6 +66,7 @@ class PluginRegistryTest {
             manifest: PluginManifest,
             hookName: String,
             argsJson: String,
+            namespace: String?,
         ): PluginInvocation {
             hookCalls += "${manifest.id}:$hookName"
             return hookResult

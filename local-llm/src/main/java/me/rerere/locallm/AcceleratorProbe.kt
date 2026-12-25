@@ -55,8 +55,15 @@ object AcceleratorProbe {
         // conservative CPU default. Everything else - including pre-API-31 devices where
         // both args are null (no Google Tensor device runs an OS that old) - gets GPU.
         return socManufacturer?.equals("Google", ignoreCase = true) == true ||
-            socModel?.contains("Tensor", ignoreCase = true) == true
+            socModel?.contains("Tensor", ignoreCase = true) == true ||
+            socModel?.let { it.uppercase().replace(" ", "") in ADRENO_6XX_SOC_MODELS } == true
     }
+
+    /** Adreno 6xx families with an unverified GPU delegate on the current SDK. */
+    private val ADRENO_6XX_SOC_MODELS = setOf(
+        "SM8150", "SM8150P", "SM8250", "SM8250-AB", "SM8250-AC", "SM8250-AD",
+        "SM8350", "SM8350-AC", "SM8450", "SM8450-AC",
+    )
 
     /**
      * Read the live device capabilities for the LiteRT runtime. Production callers

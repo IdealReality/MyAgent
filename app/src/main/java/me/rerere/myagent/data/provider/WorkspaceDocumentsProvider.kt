@@ -40,7 +40,15 @@ class WorkspaceDocumentsProvider : DocumentsProvider() {
 
     private fun allWorkspaces(): List<WorkspaceEntity> = runBlocking { dao().getAll() }
 
-    private fun workspaceName(root: String): String =
+    /**
+     * Resolve one directory listing at a time instead of one row at a time.
+     *
+     * [addFileRow] used to resolve the workspace name for every row it emitted, so a workspace
+     * with N entries performed N + 1 full `workspace.getAll()` queries, each on the binder
+     * thread — the file picker visibly stalls once a workspace holds a few hundred files.
+     * Callers now resolve the name once and pass it down.
+     */
+    private fun rootDisplayName(root: String): String =
         allWorkspaces().firstOrNull { it.root == root }?.name ?: root
 
     override fun onCreate(): Boolean = true
@@ -77,7 +85,7 @@ class WorkspaceDocumentsProvider : DocumentsProvider() {
         } else {
             val file = resolveFile(target.root, target.relPath)
             if (file.exists()) {
-                addFileRow(cursor, target.root, file)
+                addFileRow(cursor, target.root, file, rootDisplayName(target.root))
             }
         }
         return cursor
@@ -94,16 +102,17 @@ class WorkspaceDocumentsProvider : DocumentsProvider() {
             // 顶层：列出所有 workspace
             for (ws in allWorkspaces()) {
                 val dir = manager().filesDir(ws.root).also { it.mkdirs() }
-                addFileRow(cursor, ws.root, dir)
+                addFileRow(cursor, ws.root, dir, ws.name)
             }
         } else {
             val dir = resolveFile(parent.root, parent.relPath)
             if (dir.isDirectory) {
+                val rootName = rootDisplayName(parent.root)
                 dir.listFiles()
                     .orEmpty()
                     .filter { !it.name.startsWith(".l2s.") }
                     .sortedWith(compareBy<File> { !it.isDirectory }.thenBy { it.name.lowercase() })
-                    .forEach { addFileRow(cursor, parent.root, it) }
+                    .forEach { addFileRow(cursor, parent.root, it, rootName) }
             }
         }
         return cursor
@@ -225,7 +234,7 @@ class WorkspaceDocumentsProvider : DocumentsProvider() {
 
     // --- helpers ---
 
-    private fun addFileRow(cursor: MatrixCursor, root: String, file: File) {
+    private fun addFileRow(cursor: MatrixCursor, root: String, file: File, rootName: String) {
         val relPath = relPathOf(root, file)
         val isDir = file.isDirectory
         val flags = when {
@@ -240,7 +249,7 @@ class WorkspaceDocumentsProvider : DocumentsProvider() {
         }
         cursor.newRow().apply {
             add(Document.COLUMN_DOCUMENT_ID, buildDocId(root, relPath))
-            add(Document.COLUMN_DISPLAY_NAME, if (relPath.isEmpty()) workspaceName(root) else file.name)
+            add(Document.COLUMN_DISPLAY_NAME, if (relPath.isEmpty()) rootName else file.name)
             add(Document.COLUMN_MIME_TYPE, if (isDir) Document.MIME_TYPE_DIR else mimeOf(file))
             add(Document.COLUMN_FLAGS, flags)
             add(Document.COLUMN_SIZE, if (isDir) null else file.length())

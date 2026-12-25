@@ -45,7 +45,6 @@ class SubAgentSurfaceTest {
         mcpServers = setOf(mcpA),
         enableWebSearch = true,
         workspaceId = workspaceId,
-        enabledSkills = setOf("skill-x"),
         enableSubAgentToolSurface = true,
     )
 
@@ -54,7 +53,6 @@ class SubAgentSurfaceTest {
         localTools: List<LocalToolOption>? = null,
         disabledLocalTools: Set<String>? = null,
         mcpServers: Set<String>? = null,
-        skills: Set<String>? = null,
         slug: String? = null,
         name: String = "specialist",
     ) = AgentDefinition(
@@ -63,7 +61,6 @@ class SubAgentSurfaceTest {
         localTools = localTools,
         disabledLocalTools = disabledLocalTools,
         mcpServers = mcpServers,
-        skills = skills,
         slug = slug,
     )
 
@@ -123,7 +120,6 @@ class SubAgentSurfaceTest {
         assertEquals(parent.id, child.id)
         assertEquals(parent.enableWebSearch, child.enableWebSearch)
         assertEquals(parent.workspaceId, child.workspaceId)
-        assertEquals(parent.enabledSkills, child.enabledSkills)
         assertEquals(parent.enableSubAgentToolSurface, child.enableSubAgentToolSurface)
         // ...and its name is the expert's, which is what makes the derived assistant readable in
         // a log even though nothing looks it up by name.
@@ -181,19 +177,7 @@ class SubAgentSurfaceTest {
     }
 
     @Test
-    fun `a skill set alone gives the child its own surface and replaces the parent's skills`() {
-        val child = SubAgentSurface.resolveChildAssistant(
-            parent(),
-            definition(skills = setOf("skill-y")),
-        )
-        assertNotNull(child)
-        assertEquals(setOf("skill-y"), child!!.enabledSkills)
-        // The skills-only expert did not touch the tool face, so that still comes from the parent.
-        assertEquals(parent().localTools, child.localTools)
-    }
-
-    @Test
-    fun `a slug alone gives the child its own surface and a namespace-scoped cold memory dir`() {
+    fun `a slug gives the expert its own cold-memory dir inside the parent workspace`() {
         val child = SubAgentSurface.resolveChildAssistant(parent(), definition(slug = "deep-research"))
         assertNotNull(child)
         assertEquals("agents/deep-research/memory", child!!.coldMemoryDir)
@@ -239,7 +223,6 @@ class SubAgentSurfaceTest {
         assertTrue(SubAgentSurface.hasOwnSurface(definition(localTools = emptyList())))
         assertTrue(SubAgentSurface.hasOwnSurface(definition(disabledLocalTools = emptySet())))
         assertTrue(SubAgentSurface.hasOwnSurface(definition(mcpServers = emptySet())))
-        assertTrue(SubAgentSurface.hasOwnSurface(definition(skills = emptySet())))
         assertTrue(SubAgentSurface.hasOwnSurface(definition(slug = "research")))
     }
 

@@ -23,6 +23,7 @@ import me.rerere.oauth.CustomTabsOAuthAuthorizationLauncher
 import me.rerere.oauth.OAuthHttpClient
 import me.rerere.oauth.OAuthLoopbackCallbackServer
 import me.rerere.myagent.AppScope
+import me.rerere.myagent.data.ai.peer.AgentPeerStore
 import me.rerere.myagent.data.datastore.SettingsStore
 import me.rerere.myagent.data.datastore.getCurrentAssistant
 import me.rerere.myagent.data.model.Assistant
@@ -83,6 +84,12 @@ class McpManager(
         authorizationLauncher = CustomTabsOAuthAuthorizationLauncher,
         updateStatus = statusStore::update,
     )
+    /**
+     * 设备条目（外部工具的对端机器）。只要 Context，就地构造，不改 Koin 模块。
+     * 「外部工具」页的条目区与后续换道逻辑都从这里读。
+     */
+    val agentPeers = AgentPeerStore(context)
+
     private val sessionRegistry = McpSessionRegistry(
         settingsStore = settingsStore,
         appScope = appScope,

@@ -105,6 +105,37 @@ class AssistantMemoryStore(
         writeFileAtomic(File(docsDir(scopeId), name), content)
     }
 
+    // ---------- 技能笔记（notes/） ----------
+
+    /**
+     * 技能笔记目录。刻意不在四层里加第「五层」编号：笔记是模型自己的笔记本，
+     * 检索时以 `layer=N` 出现，但存储上与 L1-L4 平行，不参与 autolearn 的整理与轮转。
+     */
+    fun notesDir(scopeId: String): File = File(dirFor(scopeId), "notes")
+
+    fun listNoteFiles(scopeId: String): List<File> {
+        val dir = notesDir(scopeId)
+        if (!dir.exists()) return emptyList()
+        return dir.listFiles { f -> f.isFile && f.name.endsWith(".md", ignoreCase = true) }
+            ?.sortedBy { it.name }
+            ?: emptyList()
+    }
+
+    fun readNoteText(scopeId: String, fileName: String): String? {
+        val dir = notesDir(scopeId)
+        val target = File(dir, fileName)
+        if (!target.exists()) return null
+        return runCatching { target.readText() }.getOrNull()
+    }
+
+    /** 笔记原子写（与 L1/L3 共用 tmp+rename 兜底）。 */
+    fun writeNoteAtomic(scopeId: String, fileName: String, content: String) {
+        writeFileAtomic(File(notesDir(scopeId), fileName), content)
+    }
+
+    fun deleteNote(scopeId: String, fileName: String): Boolean =
+        File(notesDir(scopeId), fileName).delete()
+
     // ---------- L4 ----------
 
     fun readSessionsIndex(scopeId: String): SessionsIndex =

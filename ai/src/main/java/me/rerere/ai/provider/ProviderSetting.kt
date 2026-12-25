@@ -35,6 +35,21 @@ sealed class ProviderSetting {
     abstract fun editModel(model: Model): ProviderSetting
     abstract fun delModel(model: Model): ProviderSetting
     abstract fun moveMove(from: Int, to: Int): ProviderSetting
+
+    /**
+     * Reorders [models] without ever failing on a stale index.
+     *
+     * Callers are drag gestures: the indices they hand over come from a `LazyColumn`, so they can
+     * be one past the end when a drag finishes on the drop indicator, and on a list that has rows
+     * before the models they are not model indices at all. Indexing `removeAt` with those crashes
+     * the app mid-gesture (`IndexOutOfBoundsException` on the main thread — the reported bug),
+     * and an out-of-range move has no sensible outcome other than "leave the list alone".
+     */
+    protected fun moveModelIn(models: List<Model>, from: Int, to: Int): List<Model> {
+        if (from == to || from !in models.indices || to !in models.indices) return models
+        return models.toMutableList().apply { add(to, removeAt(from)) }
+    }
+
     abstract fun copyProvider(
         id: Uuid = this.id,
         enabled: Boolean = this.enabled,
@@ -55,7 +70,6 @@ sealed class ProviderSetting {
         override val customHeaders: List<CustomHeader> = emptyList(),
         var apiKey: String = "",
         var baseUrl: String = "https://api.openai.com/v1",
-        var chatCompletionsPath: String = "/chat/completions",
         var useResponseApi: Boolean = false,
         // OpenRouter only: emit per-block cache_control breakpoints. Anthropic/Gemini/Qwen
         // need them explicitly; auto-caching providers have the field stripped upstream, so
@@ -84,9 +98,15 @@ sealed class ProviderSetting {
         var historyReasoningTurns: Int? = DEFAULT_HISTORY_REASONING_TURNS,
         // OpenRouter only: provider-routing preferences emitted as the `provider` object.
         var routing: OpenRouterRouting = OpenRouterRouting(),
-        var responsesPath: String = "/responses",
     ) : ProviderSetting() {
         companion object {
+            /**
+             * 端点路径不再由用户填写：一个 baseUrl 要同时服务对话、图像、视频三类请求，
+             * 手填路径只会和网关实际路由打架。协议由代码按请求类型决定，这里只保留常量。
+             */
+            const val CHAT_COMPLETIONS_PATH = "/chat/completions"
+            const val RESPONSES_PATH = "/responses"
+
             /**
              * Three turns of replay: enough for the model to see how it reasoned through the
              * immediately preceding tool steps (which is what keeps multi-step tool loops
@@ -96,6 +116,12 @@ sealed class ProviderSetting {
              */
             const val DEFAULT_HISTORY_REASONING_TURNS = 3
         }
+
+        /**
+         * 端点 URL。baseUrl 可能带尾斜杠（用户手填、或网关给的重定向地址），这里统一收干净，
+         * 路径只由协议决定 —— 用户不再需要填 /chat/completions 这类值。
+         */
+        fun urlFor(path: String): String = endpointUrl(baseUrl, path)
 
         override fun addModel(model: Model): ProviderSetting {
             return copy(models = models + model)
@@ -109,15 +135,8 @@ sealed class ProviderSetting {
             return copy(models = models.filter { it.id != model.id })
         }
 
-        override fun moveMove(
-            from: Int,
-            to: Int
-        ): ProviderSetting {
-            return copy(models = models.toMutableList().apply {
-                val model = removeAt(from)
-                add(to, model)
-            })
-        }
+        override fun moveMove(from: Int, to: Int): ProviderSetting =
+            copy(models = moveModelIn(models, from, to))
 
         override fun copyProvider(
             id: Uuid,
@@ -168,15 +187,8 @@ sealed class ProviderSetting {
             return copy(models = models.filter { it.id != model.id })
         }
 
-        override fun moveMove(
-            from: Int,
-            to: Int
-        ): ProviderSetting {
-            return copy(models = models.toMutableList().apply {
-                val model = removeAt(from)
-                add(to, model)
-            })
-        }
+        override fun moveMove(from: Int, to: Int): ProviderSetting =
+            copy(models = moveModelIn(models, from, to))
 
         override fun copyProvider(
             id: Uuid,
@@ -223,15 +235,8 @@ sealed class ProviderSetting {
             return copy(models = models.filter { it.id != model.id })
         }
 
-        override fun moveMove(
-            from: Int,
-            to: Int
-        ): ProviderSetting {
-            return copy(models = models.toMutableList().apply {
-                val model = removeAt(from)
-                add(to, model)
-            })
-        }
+        override fun moveMove(from: Int, to: Int): ProviderSetting =
+            copy(models = moveModelIn(models, from, to))
 
         override fun copyProvider(
             id: Uuid,
@@ -273,12 +278,8 @@ sealed class ProviderSetting {
 
         override fun delModel(model: Model): ProviderSetting = this // synthetic models, no delete
 
-        override fun moveMove(from: Int, to: Int): ProviderSetting {
-            return copy(models = models.toMutableList().apply {
-                val m = removeAt(from)
-                add(to, m)
-            })
-        }
+        override fun moveMove(from: Int, to: Int): ProviderSetting =
+            copy(models = moveModelIn(models, from, to))
 
         override fun copyProvider(
             id: Uuid,
@@ -316,7 +317,7 @@ sealed class ProviderSetting {
         override fun delModel(model: Model): ProviderSetting =
             copy(models = models.filter { it.id != model.id })
         override fun moveMove(from: Int, to: Int): ProviderSetting =
-            copy(models = models.toMutableList().apply { add(to, removeAt(from)) })
+            copy(models = moveModelIn(models, from, to))
         override fun copyProvider(
             id: Uuid,
             enabled: Boolean,
@@ -348,7 +349,7 @@ sealed class ProviderSetting {
         override fun delModel(model: Model): ProviderSetting =
             copy(models = models.filter { it.id != model.id })
         override fun moveMove(from: Int, to: Int): ProviderSetting =
-            copy(models = models.toMutableList().apply { add(to, removeAt(from)) })
+            copy(models = moveModelIn(models, from, to))
         override fun copyProvider(
             id: Uuid,
             enabled: Boolean,
@@ -382,12 +383,8 @@ sealed class ProviderSetting {
         override fun delModel(model: Model): ProviderSetting =
             copy(models = models.filter { it.id != model.id })
 
-        override fun moveMove(from: Int, to: Int): ProviderSetting {
-            return copy(models = models.toMutableList().apply {
-                val model = removeAt(from)
-                add(to, model)
-            })
-        }
+        override fun moveMove(from: Int, to: Int): ProviderSetting =
+            copy(models = moveModelIn(models, from, to))
 
         override fun copyProvider(
             id: Uuid,
@@ -427,12 +424,8 @@ sealed class ProviderSetting {
         override fun delModel(model: Model): ProviderSetting =
             copy(models = models.filter { it.id != model.id })
 
-        override fun moveMove(from: Int, to: Int): ProviderSetting {
-            return copy(models = models.toMutableList().apply {
-                val model = removeAt(from)
-                add(to, model)
-            })
-        }
+        override fun moveMove(from: Int, to: Int): ProviderSetting =
+            copy(models = moveModelIn(models, from, to))
 
         override fun copyProvider(
             id: Uuid,
@@ -472,12 +465,8 @@ sealed class ProviderSetting {
         override fun delModel(model: Model): ProviderSetting =
             copy(models = models.filter { it.id != model.id })
 
-        override fun moveMove(from: Int, to: Int): ProviderSetting {
-            return copy(models = models.toMutableList().apply {
-                val model = removeAt(from)
-                add(to, model)
-            })
-        }
+        override fun moveMove(from: Int, to: Int): ProviderSetting =
+            copy(models = moveModelIn(models, from, to))
 
         override fun copyProvider(
             id: Uuid,
@@ -542,6 +531,17 @@ sealed class ProviderSetting {
 
 @Serializable
 enum class AICoreReleaseStage { STABLE, PREVIEW }
+
+/**
+ * Endpoint URL from a user-typed [baseUrl] and an API [path].
+ *
+ * A trailing slash on the base URL is common enough (pasted from docs, or a gateway redirecting
+ * to `/v1/`) that hand-written `"$baseUrl/path"` concatenation produced `//models` for every
+ * provider that did it. A path typed without its leading slash lands in the same place. Both are
+ * normalised here so chat, image, video, models and balance endpoints behave identically.
+ */
+internal fun endpointUrl(baseUrl: String, path: String): String =
+    baseUrl.trimEnd('/') + if (path.startsWith("/")) path else "/$path"
 
 // Stable IDs for the synthetic AICore provider + models so saved settings and
 // conversations referencing them survive app re-installs and provider re-seeds.

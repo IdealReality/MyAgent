@@ -21,18 +21,15 @@ plugins {
 // runs the full report locally.
 val skipLintVital = providers.gradleProperty("skipLintVital").isPresent
 
-// 部署真值不进仓库：写在 local.properties（已 gitignore）。
-// 未配置时退到文档里的示例地址；App 内仍可逐条编辑端点。
-val localProps = Properties().apply {
-    val f = rootProject.file("local.properties")
-    if (f.exists()) FileInputStream(f).use { load(it) }
-}
-val mcpHost = localProps.getProperty("myagent.mcpHost")?.takeIf { it.isNotBlank() } ?: "192.168.0.10"
-val mcpPort = localProps.getProperty("myagent.mcpPort")?.takeIf { it.isNotBlank() } ?: "8933"
-
 android {
     namespace = "me.rerere.myagent"
-    compileSdk = 37
+    // 与库模块同步到 37.2（upstream 619fe7c75 改了 AndroidLibraryConventionPlugin，
+    // 本仓 app 仍写 37.0，checkDebugAarMetadata 会因 :ai/:search 等库要求 37.2 失败）
+    compileSdk {
+        version = release(37) {
+            minorApiLevel = 2
+        }
+    }
 
     defaultConfig {
         applicationId = "com.myagent.app"
@@ -46,9 +43,6 @@ android {
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")
         }
-
-        buildConfigField("String", "MCP_HOST", "\"$mcpHost\"")
-        buildConfigField("String", "MCP_PORT", "\"$mcpPort\"")
     }
 
     splits {
@@ -155,6 +149,15 @@ android {
         // Without this every such call throws "Method w in android.util.Log not mocked",
         // which hides the behaviour under test instead of testing it.
         unitTests.isReturnDefaultValues = true
+        // RemoteCodeIntegrationTest drives a real SSH host (clangd / debugpy over ssh). It needs a
+        // reachable machine, and the debug + pure variants running in parallel fight over the same
+        // session: the probe then hangs inside JSch until JUnit's 240s timeout kills it. Excluded
+        // from the default run; use -Pmyagent.it.run=true when you want it.
+        unitTests.all { test ->
+            if (project.findProperty("myagent.it.run") != "true") {
+                test.exclude("**/RemoteCodeIntegrationTest*")
+            }
+        }
     }
     packaging {
         jniLibs {
@@ -173,6 +176,65 @@ android {
         // pattern as redundant; the runtime accepts it. Keep the rules; mute
         // the check.
         disable.add("FullBackupContent")
+        // Missing translations are a content gap, not a defect: an absent key falls back to
+        // values/strings.xml at runtime, and per-locale coverage is tracked by locale-tui.
+        // Left enabled it reports ~1900 findings and turns every lint run red.
+        disable.add("MissingTranslation")
+        // Reading resources through LocalContext.current works but does not recompose on a
+        // configuration change; stringResource/LocalResources is the correct call. 81 existing
+        // call sites predate that guidance, so report it instead of failing every lint run.
+        warning += "LocalContextGetResourceValueCall"
+
+        // --- Rules this project deliberately does not chase ------------------------------
+        // Dependency upgrades (47 + 20 + 1 findings): bumping Kotlin/Compose/AGP needs its own
+        // verification pass, not a drive-by edit.
+        disable.add("NewerVersionAvailable")
+        disable.add("GradleDependency")
+        disable.add("AndroidGradlePluginVersion")
+        // Typography: every "-" in a string gets flagged, but the strings carry model names,
+        // version numbers and URLs where an en dash would be wrong. The 158 ellipses were fixed.
+        disable.add("TypographyDashes")
+        // Composable naming (94) is style: renaming public composables and every call site.
+        disable.add("ComposableNaming")
+        // PluralsCandidate (67) needs plural resources plus pluralStringResource per call site —
+        // a migration, not a fix; the English text reads correctly today.
+        disable.add("PluralsCandidate")
+        // InlinedApi: the referenced constants are compile-time inlined ints, no runtime call.
+        disable.add("InlinedApi")
+        // SdCardPath: these literals are path whitelist/alias entries (/sdcard, /data), so the
+        // literal is the point.
+        disable.add("SdCardPath")
+        // StaticFieldLeak: the flagged ViewModels receive the application context from Koin;
+        // lint cannot tell that apart from an Activity reference.
+        disable.add("StaticFieldLeak")
+        // UseKtx: purely stylistic (String.toUri vs Uri.parse), no behaviour difference.
+        disable.add("UseKtx")
+        // BatteryLife: REQUEST_IGNORE_BATTERY_OPTIMIZATIONS is required for the on-device agent
+        // to survive Doze; this build is not Play-distributed.
+        disable.add("BatteryLife")
+        // Recycle: both call sites hand the stream to a repository or a use{} block that closes
+        // it; lint cannot follow the ownership transfer.
+        disable.add("Recycle")
+        // Product surfaces (plugin panels, HTML preview, the browser) are WebViews with JS on by
+        // design; the sandboxing lives in each caller, not in the WebSettings call.
+        disable.add("SetJavaScriptEnabled")
+        // RtlHardcoded: Compose's TextAlign.Left/Right are absolute by definition, so mapping them
+        // to Gravity.LEFT/RIGHT (ViewText) is correct, not a hardcoded-direction bug.
+        disable.add("RtlHardcoded")
+        // Deliberate reflection: DatabaseUtil sizes the cursor window, SelfPatch rewrites its own
+        // class loader path.
+        disable.add("DiscouragedPrivateApi")
+        // UnusedAttribute: canTakeScreenshot / game-mode attributes are read only on newer API
+        // levels and are ignored harmlessly below them.
+        disable.add("UnusedAttribute")
+        // VisibleForTests on test-only helpers is the intended annotation.
+        disable.add("VisibleForTests")
+        // Aligned16KB flags the prebuilt libtermux.so inside the terminal-emulator AAR; it is not
+        // rebuilt from this repository.
+        disable.add("Aligned16KB")
+        // Typos: the remaining hits are `us-central1` (a GCP region name) and similar technical
+        // identifiers, not misspellings.
+        disable.add("Typos")
         // See skipLintVital above: the fast CI lane turns the release-build lint
         // pass off, everything else keeps it on.
         checkReleaseBuilds = !skipLintVital
@@ -211,6 +273,13 @@ composeCompiler {
     stabilityConfigurationFiles.add(
         project.layout.projectDirectory.file("compose_compiler_config.conf")
     )
+    // 性能诊断用，默认关闭：`./gradlew :app:compilePureKotlin -PcomposeMetrics`
+    // 会在 app/build/compose-metrics 与 app/build/compose-reports 下产出
+    // 「哪些 Composable 不可跳过 / 哪些参数被判定为 unstable」的完整报告。
+    if (providers.gradleProperty("composeMetrics").isPresent) {
+        metricsDestination.set(layout.buildDirectory.dir("compose-metrics"))
+        reportsDestination.set(layout.buildDirectory.dir("compose-reports"))
+    }
 }
 
 tasks.register("buildAll") {
@@ -414,6 +483,9 @@ dependencies {
 
     // tests
     testImplementation(libs.junit)
+    testImplementation(libs.ktor.server.test.host)
+    testImplementation(libs.ktor.client.cio)
+    testImplementation(libs.ktor.client.content.negotiation)
     androidTestImplementation(libs.androidx.junit)
     androidTestImplementation(libs.androidx.espresso.core)
     androidTestImplementation(platform(libs.androidx.compose.bom))

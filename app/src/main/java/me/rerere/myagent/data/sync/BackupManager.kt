@@ -43,7 +43,8 @@ class BackupManager(
             val settings = settingsStore.settingsFlowRaw.first()
             ZipOutputStream(FileOutputStream(archive)).use { zip ->
                 zip.putNextEntry(ZipEntry("settings.json"))
-                zip.write(json.encodeToString(settings).toByteArray(Charsets.UTF_8))
+                // The passphrase must not travel inside the archive it protects.
+                zip.write(json.encodeToString(settings.copy(backupPassword = "")).toByteArray(Charsets.UTF_8))
                 zip.closeEntry()
                 if (BackupItem.DATABASE in selected) {
                     val snapshot = File(staging, SQLiteConfiguration.DATABASE_NAME)
@@ -67,7 +68,20 @@ class BackupManager(
                     addWorkspaces(zip)
                 }
             }
-            archive
+            val passphrase = settings.backupPassword
+            if (passphrase.isEmpty()) {
+                archive
+            } else {
+                // Everything in this zip is clear text (settings.json holds every API key), so a
+                // WebDAV/S3 copy must not be readable on its own.
+                val encrypted = File(archive.parentFile, archive.name.removeSuffix(".zip") + ".enc")
+                try {
+                    BackupArchiveCrypto.encrypt(archive, encrypted, passphrase.toCharArray())
+                } finally {
+                    archive.delete()
+                }
+                encrypted
+            }
         } catch (e: Throwable) {
             archive.delete()
             throw e
@@ -113,6 +127,8 @@ class BackupManager(
     suspend fun stageRestore(archive: File, items: Collection<BackupItem>) =
         withContext(Dispatchers.IO) {
             val selected = BackupItem.normalize(items).toSet()
+            val readable = decryptedOrSelf(archive)
+            try {
             restoreMutex.withLock {
                 val restore = pendingRestore(context)
                 val staging = restore.createStagingDirectory()
@@ -122,7 +138,7 @@ class BackupManager(
                     val stagedWal = File(stagedDatabase.path + "-wal")
                     val seen = mutableSetOf<String>()
                     var restoredEntries = 0
-                    ZipFile(archive).use { zip ->
+                    ZipFile(readable).use { zip ->
                         for (entry in zip.entries()) {
                             currentCoroutineContext().ensureActive()
                             if (entry.isDirectory) continue
@@ -186,7 +202,33 @@ class BackupManager(
                     staging.deleteRecursively()
                 }
             }
+            } finally {
+                if (readable !== archive) readable.delete()
+            }
         }
+
+    /**
+     * Returns a plain zip for [archive]: the file itself for legacy archives, or a decrypted
+     * temporary copy for archives written by [BackupArchiveCrypto]. The caller deletes anything
+     * that is not the original.
+     */
+    private suspend fun decryptedOrSelf(archive: File): File {
+        if (!BackupArchiveCrypto.isEncrypted(archive)) return archive
+        val passphrase = settingsStore.settingsFlowRaw.first().backupPassword
+        if (passphrase.isEmpty()) {
+            throw BackupPasswordException(
+                "This backup is encrypted. Set the backup password in Backup settings first.",
+            )
+        }
+        val plain = File.createTempFile("restore_", ".zip", context.cacheDir)
+        try {
+            BackupArchiveCrypto.decrypt(archive, plain, passphrase.toCharArray())
+        } catch (e: Throwable) {
+            plain.delete()
+            throw e
+        }
+        return plain
+    }
 
     private fun addFile(zip: ZipOutputStream, file: File, name: String) {
         zip.putNextEntry(ZipEntry(name))

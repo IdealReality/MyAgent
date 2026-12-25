@@ -60,7 +60,7 @@ fun ImportExportTab(
 
     // 创建文件保存的launcher
     val createDocumentLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.CreateDocument("application/zip")
+        contract = ActivityResultContracts.CreateDocument("*/*")
     ) { uri ->
         uri?.let { targetUri ->
             scope.launch {
@@ -69,10 +69,13 @@ fun ImportExportTab(
                     // 导出文件
                     val exportFile = vm.exportToFile()
 
-                    // 复制到用户选择的位置
-                    context.contentResolver.openOutputStream(targetUri)?.use { outputStream ->
-                        FileInputStream(exportFile).use { inputStream ->
-                            inputStream.copyTo(outputStream)
+                    // 复制到用户选择的位置；"wt" 才能截断已有同名的 0 字节文档，
+                    // 而返回 null 必须是失败（静默跳过会留下空备份文件还提示成功）。
+                    val outputStream = context.contentResolver.openOutputStream(targetUri, "wt")
+                        ?: error("openOutputStream returned null for $targetUri")
+                    outputStream.use { out ->
+                        FileInputStream(exportFile).use { input ->
+                            input.copyTo(out)
                         }
                     }
 
@@ -210,7 +213,10 @@ fun ImportExportTab(
                         {
                             val timestamp = LocalDateTime.now()
                                 .format(DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss"))
-                            createDocumentLauncher.launch("myagent_backup_$timestamp.zip")
+                            // With a passphrase the archive is AES-GCM ciphertext, not a zip;
+                            // naming it .zip would invite someone to "just unzip it".
+                            val suffix = if (vm.settings.value.backupPassword.isNotEmpty()) ".enc" else ".zip"
+                            createDocumentLauncher.launch("myagent_backup_$timestamp$suffix")
                         }
                     } else null,
                     headlineContent = { Text(stringResource(R.string.backup_page_local_backup_export)) },

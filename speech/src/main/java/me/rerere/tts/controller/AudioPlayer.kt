@@ -16,6 +16,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -44,7 +45,16 @@ class AudioPlayer(context: Context) {
     fun resume() = player.play()
     fun stop() = player.stop()
     fun clear() = player.clearMediaItems()
-    fun release() = player.release()
+    /**
+     * Releases ExoPlayer and the position poller's scope. The controller is done with this player
+     * at that point, so leaving the scope alive only leaked a Main-dispatcher coroutine (and its
+     * `delay` loop) for the lifetime of the process.
+     */
+    fun release() {
+        positionJob?.cancel()
+        player.release()
+        scope.cancel()
+    }
     fun seekBy(ms: Long) = player.seekTo(player.currentPosition + ms)
     fun setSpeed(speed: Float) {
         player.playbackParameters = PlaybackParameters(speed)

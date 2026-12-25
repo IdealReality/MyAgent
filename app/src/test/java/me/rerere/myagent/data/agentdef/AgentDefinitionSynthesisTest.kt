@@ -32,7 +32,6 @@ class AgentDefinitionSynthesisTest {
         localTools = listOf(LocalToolOption.TimeInfo, LocalToolOption.Workflows),
         disabledLocalTools = setOf("read_sensor"),
         mcpServers = setOf(mcpA),
-        enabledSkills = setOf("skill-x"),
         workspaceId = workspaceId,
         coldMemoryEnabled = true,
         coldMemoryDir = "parent-memory",
@@ -44,7 +43,6 @@ class AgentDefinitionSynthesisTest {
         localTools: List<LocalToolOption>? = null,
         disabledLocalTools: Set<String>? = null,
         mcpServers: Set<String>? = null,
-        skills: Set<String>? = null,
     ) = AgentDefinition(
         id = "def-1",
         name = name,
@@ -53,7 +51,6 @@ class AgentDefinitionSynthesisTest {
         localTools = localTools,
         disabledLocalTools = disabledLocalTools,
         mcpServers = mcpServers,
-        skills = skills,
         slug = slug,
     )
 
@@ -65,7 +62,6 @@ class AgentDefinitionSynthesisTest {
         assertEquals(original.localTools, derived.localTools)
         assertEquals(original.disabledLocalTools, derived.disabledLocalTools)
         assertEquals(original.mcpServers, derived.mcpServers)
-        assertEquals(original.enabledSkills, derived.enabledSkills)
         assertEquals(original.coldMemoryDir, derived.coldMemoryDir)
         assertEquals(original, derived.copy(name = original.name))
     }
@@ -107,12 +103,6 @@ class AgentDefinitionSynthesisTest {
     @Test
     fun `an empty mcp set means none, not inherit`() {
         assertEquals(emptySet<Uuid>(), definition(mcpServers = emptySet()).toAssistant(parent()).mcpServers)
-    }
-
-    @Test
-    fun `skills replace the parent's enabled skills`() {
-        assertEquals(setOf("a", "b"), definition(skills = setOf("a", "b")).toAssistant(parent()).enabledSkills)
-        assertEquals(emptySet<String>(), definition(skills = emptySet()).toAssistant(parent()).enabledSkills)
     }
 
     @Test

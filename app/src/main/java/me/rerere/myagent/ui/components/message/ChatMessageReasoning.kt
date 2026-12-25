@@ -23,7 +23,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
-import androidx.compose.runtime.collectAsState
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -224,7 +224,7 @@ fun ChainOfThoughtScope.ChatMessageReasoningStep(
             )
         },
         label = {
-            val reviewLabel by ReviewStateBus.label.collectAsState()
+            val reviewLabel by ReviewStateBus.label.collectAsStateWithLifecycle()
             if (reviewLabel != null) { Text(reviewLabel!!, style = MaterialTheme.typography.titleSmall.copy(fontFamily = chatFontFamily), color = MaterialTheme.colorScheme.primary, modifier = Modifier.shimmer(isLoading = true)) } else if (showThinkingTitle) {
                 ReasoningTitle(title = thinkingTitle)
             } else {

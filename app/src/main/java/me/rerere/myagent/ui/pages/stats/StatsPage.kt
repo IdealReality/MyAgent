@@ -70,6 +70,7 @@ import me.rerere.myagent.data.usage.UsageStatsFactory
 import me.rerere.myagent.ui.components.message.formatCost
 import me.rerere.myagent.ui.components.nav.BackButton
 import me.rerere.myagent.ui.theme.CustomColors
+import me.rerere.myagent.ui.theme.extendColors
 import me.rerere.myagent.utils.plus
 import org.koin.androidx.compose.koinViewModel
 import java.time.DayOfWeek
@@ -685,12 +686,13 @@ private fun OrchestrationTreeCard(
                         formatCompactTokens(tree.totalTokens),
                         formatCompactTokens(tree.budget ?: 0L),
                         formatCompactTokens(tree.remaining ?: 0L),
+                        tree.budgetPercentUsed ?: 0,
                     ),
                     style = MaterialTheme.typography.labelSmall,
-                    color = if (tree.budgetExceeded) {
-                        MaterialTheme.colorScheme.error
-                    } else {
-                        MaterialTheme.colorScheme.onSurfaceVariant
+                    color = when {
+                        tree.budgetExceeded -> MaterialTheme.colorScheme.error
+                        tree.budgetNearLimit -> MaterialTheme.extendColors.orange2
+                        else -> MaterialTheme.colorScheme.onSurfaceVariant
                     },
                 )
             }

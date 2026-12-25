@@ -55,10 +55,23 @@ void i18n.use(initReactI18next).init({
   },
 });
 
+/**
+ * Keep the document language in sync with the UI language so screen readers, hyphenation and
+ * `:lang()` styles follow the user's choice (the SSR default is zh-CN).
+ */
+function syncDocumentLanguage(language: string) {
+  if (typeof document !== "undefined") {
+    document.documentElement.lang = language;
+  }
+}
+
+syncDocumentLanguage(i18n.resolvedLanguage ?? i18n.language);
+
 void i18n.on("languageChanged", (language) => {
   if (typeof window !== "undefined") {
     window.localStorage.setItem("lang", language);
   }
+  syncDocumentLanguage(language);
 });
 
 export default i18n;

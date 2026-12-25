@@ -78,6 +78,20 @@ fun AssistantDetailPage(id: String) {
         modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
         containerColor = CustomColors.topBarColors.containerColor
     ) { innerPadding ->
+        // Web 控制台型助手只关心「打开哪个页面」：提示词/扩展/记忆/请求/MCP/本地工具
+        // 对它全无意义，走专用设置页，避免一屏没用的入口。
+        if (!assistant.webConsoleUrl.isNullOrBlank()) {
+            AssistantWebConsoleDetailContent(
+                assistant = assistant,
+                onUpdate = vm::updateAssistant,
+                onOpenPage = { url ->
+                    navController.navigate(Screen.WebView(url, "assistant-${assistant.id}"))
+                },
+                modifier = Modifier.padding(innerPadding),
+            )
+            return@Scaffold
+        }
+
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
             contentPadding = innerPadding + PaddingValues(8.dp),

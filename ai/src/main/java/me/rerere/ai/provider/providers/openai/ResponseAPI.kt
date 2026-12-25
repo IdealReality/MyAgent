@@ -12,7 +12,9 @@ import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonArrayBuilder
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.add
@@ -34,32 +36,35 @@ import me.rerere.ai.provider.Modality
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ModelAbility
 import me.rerere.ai.provider.ProviderSetting
-import me.rerere.ai.provider.TextGenerationResult
 import me.rerere.ai.provider.TextGenerationParams
-import me.rerere.ai.provider.stream.SseEvent
+import me.rerere.ai.provider.TextGenerationResult
 import me.rerere.ai.provider.providers.PartGroup
 import me.rerere.ai.provider.providers.groupPartsByToolBoundary
+import me.rerere.ai.provider.stream.SseEvent
 import me.rerere.ai.registry.ModelRegistry
-import me.rerere.ai.ui.StreamChunk
 import me.rerere.ai.ui.OpenAIReasoningMetadata
 import me.rerere.ai.ui.ReasoningType
 import me.rerere.ai.ui.ServerToolMetadata
 import me.rerere.ai.ui.ServerToolProtocol
 import me.rerere.ai.ui.ServerToolStatus
+import me.rerere.ai.ui.StreamChunk
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.metadataAs
 import me.rerere.ai.ui.toMetadata
 import me.rerere.ai.util.KeyRoulette
+import me.rerere.ai.util.HttpException
 import me.rerere.ai.util.configureReferHeaders
 import me.rerere.ai.util.configureSessionHeaders
 import me.rerere.ai.util.encodeBase64
 import me.rerere.ai.util.json
+import me.rerere.ai.util.logResponseContent
 import me.rerere.ai.util.mergeCustomBody
 import me.rerere.ai.util.mergeCustomHeaders
 import me.rerere.ai.util.parseErrorDetail
 import me.rerere.ai.util.redactSecrets
 import me.rerere.ai.util.stringSafe
+import me.rerere.ai.util.toHttpException
 import me.rerere.ai.util.toHeaders
 import me.rerere.common.android.Logging
 import me.rerere.common.http.await
@@ -201,7 +206,7 @@ class ResponseAPI(
             stream = false,
         )
         val request = Request.Builder()
-            .url("${providerSetting.baseUrl}${providerSetting.responsesPath}")
+            .url(providerSetting.urlFor(ProviderSetting.OpenAI.RESPONSES_PATH))
             .headers(providerSetting.mergeCustomHeaders(params.customHeaders))
             .post(json.encodeToString(requestBody).toRequestBody("application/json".toMediaType()))
             .addHeader(
@@ -220,11 +225,12 @@ class ResponseAPI(
         // await() waits for the response headers; reading the body can still block.
         client.newCall(request).await().use { response ->
             if (!response.isSuccessful) {
-                throw Exception("Failed to get response: ${response.code} ${response.body.string()}")
+                val body = response.body.string()
+                throw response.toHttpException(body, "Failed to get response: ${response.code} $body")
             }
 
             val bodyStr = response.body.string()
-            Log.i(TAG, "generateText: $bodyStr")
+            logResponseContent(TAG) { "generateText: $bodyStr" }
             val bodyJson = json.parseToJsonElement(bodyStr).jsonObject
             parseResponseOutput(bodyJson)
         }
@@ -242,7 +248,7 @@ class ResponseAPI(
             stream = true,
         )
         val request = Request.Builder()
-            .url("${providerSetting.baseUrl}${providerSetting.responsesPath}")
+            .url(providerSetting.urlFor(ProviderSetting.OpenAI.RESPONSES_PATH))
             .headers(providerSetting.mergeCustomHeaders(params.customHeaders))
             .post(json.encodeToString(requestBody).toRequestBody("application/json".toMediaType()))
             .addHeader(
@@ -278,7 +284,7 @@ class ResponseAPI(
                 type: String?,
                 data: String
             ) {
-                Log.d(TAG, "onEvent: $id/$type $data")
+                logResponseContent(TAG) { "onEvent: $id/$type $data" }
                 if (data.trim() == "[DONE]") {
                     try {
                         sendChunks(decoder.accept(SseEvent(id = id, event = type, data = data)).chunks)
@@ -334,28 +340,37 @@ class ResponseAPI(
             override fun onFailure(eventSource: EventSource, t: Throwable?, response: Response?) {
                 if (canceledByCollector.get() || completionReceived.get()) return
 
-                var exception: Throwable = t ?: IOException(
-                    "Response stream failed${response?.code?.let { " (HTTP $it)" }.orEmpty()}"
-                )
-
                 Log.w(TAG, "onFailure: ${t?.javaClass?.name} ${t?.message} / $response", t)
 
-                val bodyRaw = response?.body?.stringSafe()
-                try {
-                    if (!bodyRaw.isNullOrBlank()) {
-                        val bodyElement = Json.parseToJsonElement(bodyRaw)
-                        Log.d(TAG, "onFailure: error body $bodyElement")
-                        val detail = bodyElement.parseErrorDetail()
-                        val code = (bodyElement as? JsonObject)?.responseErrorText("code")
-                        exception = if (code != null && !detail.message.orEmpty().contains(code, ignoreCase = true)) {
-                            IOException("$code: ${detail.message.orEmpty()}", detail)
-                        } else {
-                            detail
+                val bodyRaw = runCatching { response?.body?.stringSafe() }.getOrNull()
+                var exception: Throwable = if (response != null && !response.isSuccessful) {
+                    // upstream 3a6ee1224: 非 2xx 响应要带上状态码 / Retry-After / limit_source，
+                    // 不能只给 IOException，否则 GenerationLoop 认不出 OpenRouter 的 admission 429
+                    response.toHttpException(bodyRaw)
+                } else {
+                    t ?: IOException(
+                        "Response stream failed${response?.code?.let { " (HTTP $it)" }.orEmpty()}"
+                    )
+                }
+
+                if (exception !is HttpException) {
+                    try {
+                        if (!bodyRaw.isNullOrBlank()) {
+                            val bodyElement = Json.parseToJsonElement(bodyRaw)
+                            logResponseContent(TAG) { "onFailure: error body $bodyElement" }
+                            val detail = bodyElement.parseErrorDetail()
+                            val code = (bodyElement as? JsonObject)?.responseErrorText("code")
+                            exception = if (code != null && !detail.message.orEmpty().contains(code, ignoreCase = true)) {
+                                IOException("$code: ${detail.message.orEmpty()}", detail)
+                            } else {
+                                detail
+                            }
+                            Log.i(TAG, "onFailure: $exception")
                         }
-                        Log.i(TAG, "onFailure: $exception")
+                    } catch (e: Throwable) {
+                        // 原始响应体可能带出对话内容，错误日志不再附带 (#2415)
+                        Log.w(TAG, "onFailure: failed to parse error body", e)
                     }
-                } catch (e: Throwable) {
-                    Log.w(TAG, "onFailure: failed to parse from $bodyRaw", e)
                 }
                 if (receivedMeaningfulOutput.get()) {
                     exception = ResponseStreamFailureException(
@@ -427,11 +442,20 @@ class ResponseAPI(
                 val parts = messages.first { it.role == MessageRole.SYSTEM }.parts
                 put(
                     "instructions",
-                    parts.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text })
+                    parts.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text }
+                )
             }
 
             // messages
-            put("input", buildMessages(messages, supportInputModalities = params.model.inputModalities))
+            put(
+                "input",
+                buildMessages(
+                    messages,
+                    includeHistoryReasoning = providerSetting.includeHistoryReasoning,
+                    historyReasoningTurns = providerSetting.historyReasoningTurns,
+                    supportInputModalities = params.model.inputModalities,
+                ),
+            )
 
             // reasoning
             if (params.model.abilities.contains(ModelAbility.REASONING)) {
@@ -470,6 +494,9 @@ class ResponseAPI(
                                         tool.parameters()
                                     )
                                 )
+                                // Response API 不传 strict 时默认按严格模式处理, 会把 schema 里的可选字段全部变成必填,
+                                // 模型只能给本应省略的字段硬填默认值 (0 / "" / []), 导致工具参数校验失败
+                                put("strict", false)
                             })
                         }
                     }
@@ -499,27 +526,64 @@ class ResponseAPI(
 
     fun buildMessages(
         messages: List<UIMessage>,
+        includeHistoryReasoning: Boolean = true,
+        /**
+         * `null` = replay reasoning on every assistant message (legacy behaviour). Otherwise only
+         * the newest N assistant messages carry a `reasoning` item; `0` disables replay entirely.
+         * Mirrors [ChatCompletionsAPI.buildMessages] so the setting behaves the same on both
+         * protocols — it used to be wired into chat-completions only, which silently kept sending
+         * every encrypted reasoning block when `useResponseApi` was on.
+         */
+        historyReasoningTurns: Int? = null,
         supportInputModalities: List<Modality> = listOf(Modality.TEXT, Modality.IMAGE),
     ) = buildJsonArray {
-        messages
-            .filter { message ->
-                message.role != MessageRole.SYSTEM && (
-                    message.isValidToUpload() || message.parts.any { part ->
+        val filteredMessages = messages.filter { message ->
+            message.role != MessageRole.SYSTEM && (
+                message.isValidToUpload() || (
+                    includeHistoryReasoning && message.parts.any { part ->
                         part is UIMessagePart.Reasoning &&
                             part.metadataAs<OpenAIReasoningMetadata>()?.encryptedContent != null
                     }
+                    )
                 )
-            }
-            .forEach { message ->
-                if (message.role == MessageRole.ASSISTANT) {
-                    addAssistantItems(message, supportInputModalities)
-                } else {
-                    addUserItems(message, supportInputModalities)
+        }
+
+        // Which assistant messages may replay reasoning; same rule as chat-completions.
+        val reasoningEligible: Set<Int> = when {
+            !includeHistoryReasoning -> emptySet()
+            historyReasoningTurns == null -> filteredMessages.indices.toSet()
+            historyReasoningTurns <= 0 -> emptySet()
+            else -> {
+                val eligible = HashSet<Int>()
+                var remaining = historyReasoningTurns
+                for (index in filteredMessages.indices.reversed()) {
+                    if (filteredMessages[index].role != MessageRole.ASSISTANT) continue
+                    if (remaining == 0) break
+                    eligible += index
+                    remaining--
                 }
+                eligible
             }
+        }
+
+        filteredMessages.forEachIndexed { index, message ->
+            if (message.role == MessageRole.ASSISTANT) {
+                addAssistantItems(
+                    message = message,
+                    supportInputModalities = supportInputModalities,
+                    includeReasoning = index in reasoningEligible,
+                )
+            } else {
+                addUserItems(message, supportInputModalities)
+            }
+        }
     }
 
-    private fun JsonArrayBuilder.addAssistantItems(message: UIMessage, supportInputModalities: List<Modality>) {
+    private fun JsonArrayBuilder.addAssistantItems(
+        message: UIMessage,
+        supportInputModalities: List<Modality>,
+        includeReasoning: Boolean = true,
+    ) {
         val groups = groupPartsByToolBoundary(message.parts)
         val contentBuffer = mutableListOf<UIMessagePart>()
 
@@ -530,6 +594,10 @@ class ResponseAPI(
                     group.parts.forEach { part ->
                         when (part) {
                             is UIMessagePart.Reasoning -> {
+                                // Replay is off for this message: drop the whole reasoning item,
+                                // the same wire shape chat-completions uses (nothing is sent
+                                // instead of an empty item the API would reject).
+                                if (!includeReasoning) return@forEach
                                 val reasoningMetadata = part.metadataAs<OpenAIReasoningMetadata>()
                                 val reasoningId = reasoningMetadata?.reasoningId
                                 if (reasoningId != null && !emittedReasoningIds.add(reasoningId)) {
@@ -708,9 +776,13 @@ class ResponseAPI(
             put("id", tool.toolCallId)
             put("status", tool.status.toOpenAIStatus())
             tool.input?.let { input ->
-                if (tool.toolName.removeSuffix("_call") == "web_search") put("action", input)
-                else if (input is JsonObject) input.forEach { (key, value) -> put(key, value) }
-                else put("input", input)
+                if (tool.toolName.removeSuffix("_call") == "web_search") {
+                    put("action", input)
+                } else if (input is JsonObject) {
+                    input.forEach { (key, value) -> put(key, value) }
+                } else {
+                    put("input", input)
+                }
             }
             tool.output?.let { put("output", it) }
         })
@@ -773,7 +845,6 @@ class ResponseAPI(
     }
 
     internal fun parseResponseOutput(jsonObject: JsonObject): TextGenerationResult {
-        println(jsonObject)
         val outputs = jsonObject["output"]?.jsonArray ?: error("output not found")
         val parts = arrayListOf<UIMessagePart>()
 
@@ -845,6 +916,16 @@ class ResponseAPI(
                     )
                 }
 
+                // 部分兼容网关会在服务端执行函数工具，并把结果作为 function_call_output 一起返回
+                "function_call_output" -> {
+                    val callId = output["call_id"]?.jsonPrimitive?.content ?: error("call_id not found")
+                    val index = parts.indexOfLast { it is UIMessagePart.Tool && it.toolCallId == callId }
+                    if (index >= 0) {
+                        val tool = parts[index] as UIMessagePart.Tool
+                        parts[index] = tool.copy(output = listOf(UIMessagePart.Text(output.functionCallOutputText())))
+                    }
+                }
+
                 "message" -> {
                     val content = output["content"]?.jsonArray ?: error("content not found")
                     content.map { it.jsonObject }.forEach { part ->
@@ -895,6 +976,17 @@ class ResponseAPI(
             reasoningTokens = jsonObject["output_tokens_details"]?.jsonObjectOrNull?.get("reasoning_tokens")?.jsonPrimitive?.intOrNull,
         )
     }
+}
+
+// function_call_output.output 可以是字符串，也可以是 input_text 等内容数组
+internal fun JsonObject.functionCallOutputText(): String = when (val output = get("output")) {
+    null, is JsonNull -> ""
+    is JsonPrimitive -> output.content
+    is JsonArray -> output.mapNotNull { item ->
+        item.jsonObjectOrNull?.takeIf { it["type"]?.jsonPrimitive?.contentOrNull == "input_text" }
+            ?.get("text")?.jsonPrimitive?.contentOrNull
+    }.takeIf { it.isNotEmpty() }?.joinToString("\n") ?: output.toString()
+    else -> output.toString()
 }
 
 internal fun isOpenAIServerToolCall(type: String): Boolean =

@@ -3,11 +3,10 @@ package me.rerere.ai.provider.providers.openai
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
-import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.core.Tool
@@ -64,7 +63,8 @@ internal class ChatCompletionsStreamDecoder(
 
         val chunks = buildList {
             event.data.trim().split("\n").filter(String::isNotBlank).forEach { line ->
-                val payload = json.parseToJsonElement(line).jsonObject
+                // 部分中转会在流中夹杂 `data: null` 之类的非对象行，直接跳过
+                val payload = json.parseToJsonElement(line).jsonObjectOrNull ?: return@forEach
                 payload["error"]?.let { throw it.parseErrorDetail() }
                 responseId = payload["id"]?.jsonPrimitive?.contentOrNull ?: responseId
                 responseModel = payload["model"]?.jsonPrimitive?.contentOrNull ?: responseModel
@@ -130,14 +130,11 @@ internal class ChatCompletionsStreamDecoder(
     private fun parseMessage(payload: JsonObject): UIMessage {
         val role = MessageRole.fromValueOrNull(payload["role"]?.jsonPrimitiveOrNull?.contentOrNull)
             ?: MessageRole.ASSISTANT
-        val content = payload["content"]?.jsonPrimitiveOrNull?.contentOrNull ?: ""
+        val parsedContent = parseChatCompletionsContent(payload["content"])
+        val content = parsedContent.text
         val reasoning = payload["reasoning_content"]?.jsonPrimitiveOrNull?.contentOrNull
             ?: payload["reasoning"]?.jsonPrimitiveOrNull?.contentOrNull
-            ?: payload["content"]?.takeIf { it is JsonArray }?.let { array ->
-                array.jsonArrayOrNull?.getOrNull(0)?.jsonObjectOrNull
-                    ?.get("thinking")?.jsonArrayOrNull?.getOrNull(0)?.jsonObjectOrNull
-                    ?.get("text")?.jsonPrimitiveOrNull?.contentOrNull
-            }
+            ?: parsedContent.reasoning
         val reasoningMetadata = accumulateReasoningDetails(payload["reasoning_details"]?.jsonArrayOrNull)
         val images = payload["images"] as? JsonArray ?: JsonArray(emptyList())
 
@@ -178,7 +175,7 @@ internal class ChatCompletionsStreamDecoder(
     private fun accumulateReasoningDetails(details: JsonArray?): JsonObject? {
         if (details == null) return null
         details.forEachIndexed { fallbackIndex, element ->
-            val incoming = element.jsonObject
+            val incoming = element.jsonObjectOrNull ?: return@forEachIndexed
             val index = incoming["index"]?.jsonPrimitive?.intOrNull ?: fallbackIndex
             reasoningDetailsByIndex[index] = mergeReasoningDetail(reasoningDetailsByIndex[index], incoming)
         }
@@ -200,16 +197,26 @@ internal class ChatCompletionsStreamDecoder(
         }
     }
 
-    private fun parseAnnotations(array: JsonArray): List<UIMessageAnnotation> = array.map { element ->
-        val type = element.jsonObject["type"]?.jsonPrimitive?.contentOrNull ?: error("type is null")
+    /**
+     * Unknown or malformed annotations are skipped, never thrown.
+     *
+     * This runs inside the same `buildList` as the text delta of one SSE event, so an
+     * `error(...)` here aborted the whole `accept` and the event's text was dropped with it —
+     * a gateway that starts returning `file_citation` / `audio` / its own annotation type
+     * looked like "replies randomly lose a few characters". An annotation is decoration; the
+     * message body must survive one we do not recognise.
+     */
+    private fun parseAnnotations(array: JsonArray): List<UIMessageAnnotation> = array.mapNotNull { element ->
+        val annotation = element.jsonObjectOrNull ?: return@mapNotNull null
+        val type = annotation["type"]?.jsonPrimitiveOrNull?.contentOrNull ?: return@mapNotNull null
         when (type) {
             "url_citation" -> UIMessageAnnotation.UrlCitation(
-                title = element.jsonObject["url_citation"]?.jsonObject
+                title = annotation["url_citation"]?.jsonObjectOrNull
                     ?.get("title")?.jsonPrimitive?.contentOrNull ?: "",
-                url = element.jsonObject["url_citation"]?.jsonObject
+                url = annotation["url_citation"]?.jsonObjectOrNull
                     ?.get("url")?.jsonPrimitive?.contentOrNull ?: "",
             )
-            else -> error("unknown annotation type: $type")
+            else -> null
         }
     }
 
@@ -245,21 +252,29 @@ internal class ChatCompletionsStreamDecoder(
             message.parts.forEach { part ->
                 when (part) {
                     is UIMessagePart.Text -> if (part.text.isNotEmpty()) {
-                        addAll(closeReasoning()); addAll(closeImage()); addAll(closeTools())
+                        addAll(closeReasoning())
+                        addAll(closeImage())
+                        addAll(closeTools())
                         val id = textId ?: nextId(sourceId, "text").also {
-                            textId = it; add(StreamChunk.TextStart(it))
+                            textId = it
+                            add(StreamChunk.TextStart(it))
                         }
                         add(StreamChunk.TextDelta(id, part.text))
                     }
                     is UIMessagePart.Reasoning -> if (part.reasoning.isNotEmpty() || part.metadata != null) {
-                        addAll(closeText()); addAll(closeImage()); addAll(closeTools())
+                        addAll(closeText())
+                        addAll(closeImage())
+                        addAll(closeTools())
                         val id = reasoningId ?: nextId(sourceId, "reasoning").also {
-                            reasoningId = it; add(StreamChunk.ReasoningStart(it, part.metadata))
+                            reasoningId = it
+                            add(StreamChunk.ReasoningStart(it, part.metadata))
                         }
                         add(StreamChunk.ReasoningDelta(id, part.reasoning, part.metadata))
                     }
                     is UIMessagePart.Tool -> {
-                        addAll(closeText()); addAll(closeReasoning()); addAll(closeImage())
+                        addAll(closeText())
+                        addAll(closeReasoning())
+                        addAll(closeImage())
                         val id = part.toolCallId.ifBlank { lastToolId ?: nextId(sourceId, "tool") }
                         var nameDelta = part.toolName
                         if (openToolIds.add(id)) {
@@ -272,9 +287,12 @@ internal class ChatCompletionsStreamDecoder(
                         }
                     }
                     is UIMessagePart.Image -> {
-                        addAll(closeText()); addAll(closeReasoning()); addAll(closeTools())
+                        addAll(closeText())
+                        addAll(closeReasoning())
+                        addAll(closeTools())
                         val id = imageId ?: nextId(sourceId, "image").also {
-                            imageId = it; add(StreamChunk.ImageStart(it, metadata = part.metadata))
+                            imageId = it
+                            add(StreamChunk.ImageStart(it, metadata = part.metadata))
                         }
                         add(StreamChunk.ImageDelta(id, part.url.substringAfter(";base64,", part.url), part.metadata))
                     }
@@ -285,17 +303,28 @@ internal class ChatCompletionsStreamDecoder(
         }
 
         fun finish(reason: String?, responseId: String?, model: String?): List<StreamChunk> = buildList {
-            addAll(closeText()); addAll(closeReasoning()); addAll(closeImage()); addAll(closeTools())
+            addAll(closeText())
+            addAll(closeReasoning())
+            addAll(closeImage())
+            addAll(closeTools())
             add(StreamChunk.Finish(reason, responseId, model))
         }
 
-        private fun closeText() = textId?.let { textId = null; listOf(StreamChunk.TextEnd(it)) }.orEmpty()
-        private fun closeReasoning() = reasoningId?.let {
-            reasoningId = null; listOf(StreamChunk.ReasoningEnd(it))
+        private fun closeText() = textId?.let {
+            textId = null
+            listOf(StreamChunk.TextEnd(it))
         }.orEmpty()
-        private fun closeImage() = imageId?.let { imageId = null; listOf(StreamChunk.ImageEnd(it)) }.orEmpty()
+        private fun closeReasoning() = reasoningId?.let {
+            reasoningId = null
+            listOf(StreamChunk.ReasoningEnd(it))
+        }.orEmpty()
+        private fun closeImage() = imageId?.let {
+            imageId = null
+            listOf(StreamChunk.ImageEnd(it))
+        }.orEmpty()
         private fun closeTools() = openToolIds.toList().map { StreamChunk.ToolCallEnd(it) }.also {
-            openToolIds.clear(); lastToolId = null
+            openToolIds.clear()
+            lastToolId = null
         }
         private fun nextId(sourceId: String?, kind: String): String =
             "${sourceId?.takeIf(String::isNotBlank)?.let { "$it:" }.orEmpty()}$kind-${++sequence}"

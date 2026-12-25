@@ -355,6 +355,16 @@ fun SettingWebPage() {
                             )
                         },
                     )
+                    if (serverState.loopbackForcedForSecurity) {
+                        item(
+                            headlineContent = {
+                                Text(
+                                    text = stringResource(R.string.setting_page_web_server_security_loopback),
+                                    color = MaterialTheme.colorScheme.tertiary,
+                                )
+                            },
+                        )
+                    }
                     if (serverState.error != null) {
                         item(
                             headlineContent = {

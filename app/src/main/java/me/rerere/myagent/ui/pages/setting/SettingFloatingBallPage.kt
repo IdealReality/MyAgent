@@ -34,6 +34,7 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -94,7 +95,7 @@ fun SettingFloatingBallPage(vm: SettingVM = koinViewModel()) {
     var showColorDialog by remember { mutableStateOf(false) }
     // Draft so dragging the slider does not write DataStore on every frame; committed on release.
     var alphaDraft by remember(settings.floatingBallHiddenAlpha) {
-        mutableStateOf(settings.floatingBallHiddenAlpha.toFloat())
+        mutableFloatStateOf(settings.floatingBallHiddenAlpha.toFloat())
     }
     // Same idea for the colour picker: edited locally, committed when the dialog is confirmed.
     var colorDraft by remember(showColorDialog) { mutableStateOf(settings.floatingBallColor) }

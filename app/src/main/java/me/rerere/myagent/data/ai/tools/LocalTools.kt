@@ -240,6 +240,18 @@ sealed class LocalToolOption {
     // （实现见 AssistantConfigTools）。
     @Serializable @SerialName("assistant_config")     data object AssistantConfig     : LocalToolOption()
 
+    /**
+     * 稠密向量库（`vector_embed` / `vector_index` / `vector_search` / `vector_collections`）。
+     *
+     * 之前它由全局 `settings.embeddingEnabled` 直接 addAll 进工具面，因此**不出现在助手的
+     * 本地工具页**：用户无法看到它，也无法关掉其中某个工具。作为一个普通分组接入后，它就
+     * 和别的组一样接受 surface 解析（逐工具 opt-out + 渐进目录）。
+     *
+     * 组的"总开关"仍是全局的「向量索引模型」开关——没装模型时注册只会让每次调用都报错，
+     * 所以这里是 AND，而不是替代（见 [LocalToolGroups.defaultOn]）。
+     */
+    @Serializable @SerialName("vector_index")         data object VectorIndex         : LocalToolOption()
+
 }
 
 /**
@@ -421,6 +433,12 @@ class LocalTools(
     private val providerManager: me.rerere.ai.provider.ProviderManager,
     private val filesManager: me.rerere.myagent.data.files.FilesManager,
     private val genMediaRepository: me.rerere.myagent.data.repository.GenMediaRepository,
+    /**
+     * 稠密向量库（`/app-db` 的 `vector_chunk` 表）。[LocalToolOption.VectorIndex] 组把
+     * `vector_*` 交回统一工具面；同一个 store 也被记忆检索复用，所以助手的工作区文档、
+     * 记忆块和 `vector_search` 看到的永远是同一张表。
+     */
+    private val vectorStore: me.rerere.myagent.data.vector.VectorStore,
 ) {
     val javascriptTool by lazy {
         Tool(
@@ -744,17 +762,23 @@ class LocalTools(
             needsApproval = { true },
             execute = {
                 // Reached only when no human-in-the-loop surface intercepted this call. The
-                // in-app question card and the Telegram clarify flow both handle ask_user before
-                // execute() runs; any other context (cron jobs, sub-agents) has nobody to answer,
-                // so return a graceful envelope telling the model to ask in plain text rather than
-                // throwing an opaque tool_failed.
+                // in-app question card and the Telegram clarify flow both handle ask_user
+                // before execute() runs; any other context (cron jobs, sub-agents) has nobody
+                // to answer right now. Instead of failing — which pushed the model into
+                // restating the question in prose and then guessing — the call parks: the
+                // question stays in the conversation as a tool result, the turn ends, and the
+                // run is recorded as waiting for a person. The user opens the conversation
+                // and answers there; that reply resumes the work under the same context.
                 listOf(
                     UIMessagePart.Text(
                         buildJsonObject {
-                            put("error", "ask_user_unavailable")
+                            put("status", "ask_user_pending")
                             put(
                                 "detail",
-                                "Interactive questions aren't available in this context. Ask your question in your normal reply text instead; the user will read it and answer."
+                                "No interactive surface is available in this context. The question " +
+                                    "is now recorded in this conversation. End your turn and wait " +
+                                    "for the user's reply here; do not repeat the question in prose " +
+                                    "and do not proceed on an assumption."
                             )
                         }.toString()
                     )
@@ -767,6 +791,21 @@ class LocalTools(
         options: List<LocalToolOption>,
         invocationContext: ToolInvocationContext = ToolInvocationContext.EMPTY,
         disabledToolNames: Set<String> = emptySet(),
+        /**
+         * 调用方助手绑定的工作区。`vector_index` 用它解析文件路径；其它组不读它。
+         * 走参数而不是 [ToolInvocationContext]，因为同一个助手的所有调用点（聊天、cron、
+         * workflow）共享同一个 workspaceId，它属于助手而不是某一次调用。
+         */
+        workspaceId: String? = null,
+        /**
+         * 清单模式：只列目录、不装配给模型。
+         *
+         * 设置页的「本地工具」/审批页/专家调色板都是这个用法——它们要展示「这个组里有哪几个
+         * 工具」，而不是「此刻能不能调」。没装向量模型时 [LocalToolOption.VectorIndex] 的
+         * 四个工具仍要出现在清单里（否则组行显示 0 个工具、也无法预配置），只是真正的工具面
+         * 不会注册它们。
+         */
+        inventory: Boolean = false,
     ): List<Tool> {
         val tools = mutableListOf<Tool>()
         tools.add(sideReviewTool(settingsStore))
@@ -1065,8 +1104,8 @@ class LocalTools(
             tools.add(me.rerere.myagent.costguards.checkTokenUsageTool(settingsStore, conversationRepo))
         }
         if (options.contains(LocalToolOption.SkillImport)) {
-            tools.add(me.rerere.myagent.skills.skillInstallFromUrlTool(skillUrlImporter, settingsStore, skillManager))
-            tools.add(me.rerere.myagent.skills.skillInstallFromTextTool(skillUrlImporter, settingsStore, skillManager))
+            tools.add(me.rerere.myagent.skills.skillInstallFromUrlTool(skillUrlImporter, skillManager))
+            tools.add(me.rerere.myagent.skills.skillInstallFromTextTool(skillUrlImporter, skillManager))
         }
         if (options.contains(LocalToolOption.JsSkills)) {
             tools.add(me.rerere.myagent.skills.js.runJsTool(
@@ -1170,6 +1209,8 @@ class LocalTools(
             tools.add(keyboardEditorInfoTool(keyboardApiClient))
             tools.add(keyboardSetCursorTool(keyboardApiClient))
             tools.add(keyboardSelectRangeTool(keyboardApiClient))
+            // 键盘自维护（同签名的 CyIME）：查状态、读写 Rime 配置、重新部署、读日志。
+            tools.add(cyimeMaintainTool(me.rerere.myagent.data.keyboard.MaintenanceClient(context)))
         }
         if (options.contains(LocalToolOption.ImageGeneration)) {
             // P2-33 image generation tools
@@ -1203,6 +1244,16 @@ class LocalTools(
                     modelCanSeeVideos = invocationContext.modelCanSeeVideos,
                 )
             )
+        }
+        if (options.contains(LocalToolOption.VectorIndex)) {
+            // 工具面：全局「向量索引模型」开关是总闸——没装模型时这四个工具只会返回「先装
+            // 模型」的错误，注册它们等于每轮白送四份 schema。清单（inventory）例外：设置页
+            // 要能看见组里有什么、能逐工具关掉，和此刻能不能调是两件事。
+            if (inventory || settingsStore.settingsFlow.value.embeddingEnabled) {
+                tools.addAll(
+                    me.rerere.myagent.data.vector.VectorTools.build(vectorStore, workspaceId)
+                )
+            }
         }
         if (options.contains(LocalToolOption.ModelControl)) {
             // P2-37 — the model roster. The read side is free (settings → text); the three

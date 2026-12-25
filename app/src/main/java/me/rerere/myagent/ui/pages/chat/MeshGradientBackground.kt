@@ -20,6 +20,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
+import me.rerere.myagent.ui.components.ui.rememberLoopAnimationsEnabled
 import me.rerere.myagent.ui.theme.LocalDarkMode
 import me.rerere.myagent.ui.theme.LocalMonoTheme
 import kotlin.math.PI
@@ -40,6 +41,10 @@ import kotlin.math.sin
  * 120Hz 屏幕上空闲时也是 120fps),而是用一个按 [FRAME_INTERVAL_MS] 限速的时间源推进,
  * 只在 Canvas 的绘制 lambda 里读取,这样状态更新只触发重绘,不触发重组。生命周期低于
  * STARTED(切后台、锁屏)时循环挂起,不再消耗 CPU。
+ *
+ * 系统「移除动画」(animator duration scale = 0) 时整段漂移都不启动:这是纯装饰动画,
+ * 没有信息量,不给「我已经关掉动画」的用户继续每 33ms 重绘一次。渐变本身仍然画出来,
+ * 只是停在第一帧。判断与其它循环组件共用 [rememberLoopAnimationsEnabled]。
  */
 private const val FRAME_INTERVAL_MS = 33L // 约 30fps 上限;漂移很慢,肉眼看不出和更高帧率的差别
 
@@ -50,7 +55,9 @@ fun MeshGradientBackground(
 ) {
     val elapsedMillis = remember { mutableFloatStateOf(0f) }
     val lifecycleOwner = LocalLifecycleOwner.current
-    LaunchedEffect(lifecycleOwner) {
+    val animationsEnabled = rememberLoopAnimationsEnabled()
+    LaunchedEffect(lifecycleOwner, animationsEnabled) {
+        if (!animationsEnabled) return@LaunchedEffect
         lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             // 从上次暂停处继续,回到前台时不会跳回初始画面
             val start = withInfiniteAnimationFrameMillis { it } - elapsedMillis.floatValue.toLong()

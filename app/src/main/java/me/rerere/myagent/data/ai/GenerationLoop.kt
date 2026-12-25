@@ -25,6 +25,7 @@ import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.retryWhen
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.JsonElement
 import me.rerere.myagent.service.AgentOverlay
 import me.rerere.myagent.service.RikkaAccessibilityService
 import kotlinx.datetime.TimeZone
@@ -51,8 +52,10 @@ import me.rerere.ai.ui.StreamChunkHandler
 import me.rerere.ai.ui.handleTextGenerationResult
 import me.rerere.ai.ui.limitContext
 import me.rerere.ai.util.HttpException
+import me.rerere.ai.util.isAdmissionTimeout
 import me.rerere.ai.util.redactSecrets
 import me.rerere.myagent.data.repository.ConversationRepository
+import me.rerere.myagent.data.agentrun.RecoveryNoteDelivery
 import me.rerere.myagent.data.ai.limits.ConversationReasoningOverrides
 import me.rerere.myagent.data.ai.tools.ConversationInjections
 import me.rerere.myagent.data.ai.tools.assistantConfigPromptHint
@@ -90,6 +93,9 @@ private const val TAG = "GenerationHandler"
 private const val FALLBACK_TOOL_RESULT_MAX_TOKENS = 8_000
 private const val GENERATION_STREAM_RETRY_INITIAL_DELAY_MS = 750L
 private const val GENERATION_STREAM_RETRY_MAX_DELAY_MS = 4_000L
+// OpenRouter admission-control 429 (upstream 3a6ee1224, #2477): 5s、15s、30s，有 Retry-After 优先用它（上限 60s）
+private val ADMISSION_RETRY_DELAYS_MS = listOf(5_000L, 15_000L, 30_000L)
+private const val ADMISSION_RETRY_MAX_RETRY_AFTER_MS = 60_000L
 
 /**
  * Upper bound for both stream-silence watchdogs, in seconds. Its only job is to keep a hand-typed
@@ -106,6 +112,15 @@ private const val STREAM_SILENCE_MAX_SECONDS = NetworkSetting.MAX_WATCHDOG_SECON
 private const val MAX_STREAM_CONTINUATIONS = 2
 
 /**
+ * How many times a reply that ended NORMALLY but hit the provider's output cap
+ * (`finish_reason = length` / `max_tokens` / `incomplete`) is continued. Deliberately a
+ * separate budget from [MAX_STREAM_CONTINUATIONS]: truncation is a routine, expected end of a
+ * long answer, while a transport break is an incident — sharing one counter would let a long
+ * document eat the recovery budget it may still need.
+ */
+private const val MAX_TRUNCATION_CONTINUATIONS = 2
+
+/**
  * U3 — the synthetic user turn appended to a continuation request. It is sent to the provider but
  * never written back into the visible conversation, so the user only sees the streamed continuation
  * text (which merges into the same assistant message).
@@ -114,6 +129,35 @@ internal const val CONTINUATION_INSTRUCTION =
     "Your previous reply was cut off by a network error. Continue it from exactly where it " +
         "stopped. Do not repeat anything you already wrote, do not restate the question, and do " +
         "not start over — just keep going to a natural end."
+
+/**
+ * The synthetic user turn for "the user hand-edited the last assistant reply and asked to redo
+ * what follows". Deliberately a different instruction from [CONTINUATION_INSTRUCTION]: nothing
+ * broke, the edited text is final, and the model must write the *next* assistant message rather
+ * than re-answer the turn or rewrite the edit.
+ */
+internal const val EDITED_ASSISTANT_CONTINUATION_INSTRUCTION =
+    "The previous assistant message was edited by the user and is now final. Continue the " +
+        "conversation from it: write what comes next. Do not repeat or paraphrase the edited " +
+        "message, do not restate the question, and do not start the answer over."
+
+/**
+ * How the next request relates to a trailing ASSISTANT message in the history.
+ *
+ * Two continuation shapes need two different instructions *and* two different merge targets, so
+ * they cannot share one boolean:
+ *  - [ResumeInterrupted]: the stream broke mid-reply. The model keeps writing the SAME message
+ *    (the text continues in the same bubble, so the user sees one answer, not two).
+ *  - [ContinueEditedAssistant]: the user hand-edited that finished reply and asked to redo what
+ *    follows. The model's output is a NEW assistant message — a new node — and the edited text
+ *    must survive byte-for-byte. Without the distinction the stream handler merges into the last
+ *    assistant message (its documented behaviour) and silently overwrites the user's edit.
+ */
+enum class AssistantContinuation {
+    None,
+    ResumeInterrupted,
+    ContinueEditedAssistant,
+}
 
 private val USER_CANCELLATION_MARKERS = listOf(
     "canceled by user",
@@ -157,6 +201,10 @@ internal fun shouldRetryGenerationStreamFailure(
     if (receivedMeaningfulOutput || retryAttempt >= maxRetries.coerceAtLeast(0).toLong()) {
         return false
     }
+    // OpenRouter 没来得及核实余额时的 429：请求没发给模型，等一会儿再试是上游明确的语义
+    if (failure.isAdmissionRetryable()) {
+        return true
+    }
     if (failure is ResponseStreamErrorException || isContextLimitFailure(failure)) {
         return false
     }
@@ -195,6 +243,53 @@ internal fun shouldContinueGenerationStream(
     if (isNonRetryableClientError(failure)) return false
     if (isQuotaExhaustedFailure(failure)) return false
     return true
+}
+
+/**
+ * Provider-agnostic test for "the reply ended because it ran out of output budget" rather than
+ * because it was finished. Every provider spells it differently — OpenAI `length`, Anthropic
+ * `max_tokens`, Gemini `MAX_TOKENS`, some gateways `incomplete` — so the check is a
+ * case-insensitive substring match on all three families. Matching all spellings is deliberate:
+ * missing a truncation is silent (the user reads a half answer and thinks it ended), while
+ * matching one extra time costs a single continuation request.
+ */
+internal fun isTruncatedFinishReason(reason: String?): Boolean {
+    val normalized = reason?.lowercase() ?: return false
+    return "length" in normalized ||
+        "max_token" in normalized ||
+        "incomplete" in normalized
+}
+
+/**
+ * Should a reply that ended normally with [finishReason] be continued instead of handed back?
+ *
+ * Unlike [shouldContinueGenerationStream] this is reached on the success path: there is no
+ * failure to classify, only a finish reason plus the fact that text was actually produced.
+ * A reply that produced nothing is left to the existing failure/retry paths — continuing from an
+ * empty partial has nothing to anchor on.
+ */
+internal fun shouldContinueTruncatedReply(
+    finishReason: String?,
+    receivedMeaningfulOutput: Boolean,
+    continuationsUsed: Int,
+    maxContinuations: Int = MAX_TRUNCATION_CONTINUATIONS,
+): Boolean {
+    if (!receivedMeaningfulOutput) return false
+    if (continuationsUsed >= maxContinuations.coerceAtLeast(0)) return false
+    return isTruncatedFinishReason(finishReason)
+}
+
+/**
+ * Can [partial] seed a TRUNCATION continuation?
+ *
+ * Stricter than [canContinueFromPartial]: a truncated reply that ended with a tool call must be
+ * left to the tool loop (the next step executes the tool), not continued as text. A completed
+ * tool call is a [UIMessagePart.Tool], not the half-streamed [UIMessagePart.ToolCall] that the
+ * transport-break check already excludes — so the check has to name both.
+ */
+internal fun canContinueTruncatedPartial(partial: UIMessage?): Boolean {
+    if (!canContinueFromPartial(partial)) return false
+    return partial!!.parts.none { it is UIMessagePart.Tool || it is UIMessagePart.ToolCall }
 }
 
 /**
@@ -262,6 +357,21 @@ private fun continueStatusText(
     max: Int,
 ): String = context.getString(me.rerere.myagent.R.string.chat_page_continuing, number, max)
 
+/**
+ * Status line while continuing a reply the provider cut off at its output cap. Kept separate from
+ * [continueStatusText] because "connection lost" would be a lie here: the transport was fine, the
+ * model simply ran out of output budget.
+ */
+private fun truncatedContinueStatusText(
+    context: Context,
+    number: Int,
+    max: Int,
+): String = context.getString(
+    me.rerere.myagent.R.string.chat_page_continuing_truncated,
+    number,
+    max,
+)
+
 // A 4xx other than the RETRYABLE_4XX_STATUS_CODES exceptions is deterministic: the same
 // request will fail the same way on every retry. 5xx and failures with no known status code
 // (most providers don't attach one) keep the existing retry behaviour.
@@ -285,6 +395,7 @@ private val QUOTA_EXHAUSTED_MARKERS = listOf(
 )
 
 private fun isQuotaExhaustedFailure(failure: Throwable): Boolean {
+    if (failure.isAdmissionRetryable()) return false
     val statusCode = generateSequence(failure) { it.cause }
         .take(8)
         .filterIsInstance<HttpException>()
@@ -315,9 +426,27 @@ private fun isContextLimitFailure(failure: Throwable): Boolean =
                 "maximum context window" in text
         }
 
-private fun generationStreamRetryDelayMs(retryAttempt: Long): Long =
-    ((retryAttempt + 1) * GENERATION_STREAM_RETRY_INITIAL_DELAY_MS)
+private fun Throwable.findAdmissionTimeout(): HttpException? =
+    generateSequence(this) { it.cause }
+        .take(8)
+        .filterIsInstance<HttpException>()
+        .firstOrNull { it.isAdmissionTimeout() }
+
+internal fun Throwable.isAdmissionRetryable(): Boolean = findAdmissionTimeout() != null
+
+internal fun generationStreamRetryDelayMs(retryAttempt: Long, failure: Throwable? = null): Long {
+    val admission = failure?.findAdmissionTimeout()
+    if (admission != null) {
+        val retryAfterMs = admission.retryAfter?.inWholeMilliseconds
+        if (retryAfterMs != null && retryAfterMs > 0) {
+            return retryAfterMs.coerceAtMost(ADMISSION_RETRY_MAX_RETRY_AFTER_MS)
+        }
+        val index = retryAttempt.coerceIn(0L, (ADMISSION_RETRY_DELAYS_MS.size - 1).toLong()).toInt()
+        return ADMISSION_RETRY_DELAYS_MS[index]
+    }
+    return ((retryAttempt + 1) * GENERATION_STREAM_RETRY_INITIAL_DELAY_MS)
         .coerceAtMost(GENERATION_STREAM_RETRY_MAX_DELAY_MS)
+}
 
 private fun retryFailureReason(failure: Throwable): String =
     generateSequence(failure) { it.cause }
@@ -332,12 +461,19 @@ private fun retryStatusText(
     retryNumber: Long,
     maxRetries: Int,
     failure: Throwable,
-): String = context.getString(
-    me.rerere.myagent.R.string.chat_page_retrying,
-    retryNumber,
-    maxRetries,
-    retryFailureReason(failure),
-)
+): String {
+    val reason = if (failure.isAdmissionRetryable()) {
+        context.getString(me.rerere.myagent.R.string.chat_generation_provider_busy)
+    } else {
+        retryFailureReason(failure)
+    }
+    return context.getString(
+        me.rerere.myagent.R.string.chat_page_retrying,
+        retryNumber,
+        maxRetries,
+        reason,
+    )
+}
 
 /**
  * Poll [notifier] while a streamed reply is in flight and turn its verdict into the same
@@ -407,7 +543,7 @@ private suspend fun <T> retryGenerationTransportRequest(
                 )) {
                 throw failure
             }
-            val delayMs = generationStreamRetryDelayMs(retryAttempt)
+            val delayMs = generationStreamRetryDelayMs(retryAttempt, failure)
             Log.w(
                 TAG,
                 "generateText: retrying after failure " +
@@ -461,6 +597,36 @@ sealed interface GenerationChunk {
     data class Messages(
         val messages: List<UIMessage>
     ) : GenerationChunk
+
+    /**
+     * Emitted once, immediately before the flow completes, when the turn stopped for a reason the
+     * user needs to know about but that is NOT a failure (a failure is thrown). The payload is
+     * carried out of the loop as data instead of a synthetic message: appending a notice to
+     * `messages` would write it into the conversation JSON and feed it back to the model on every
+     * later turn, corrupting the context for a purely UI-level fact.
+     */
+    data class TurnEnded(
+        val reason: GenerationExitReason
+    ) : GenerationChunk
+}
+
+/**
+ * Why a generation turn ended without a natural finish.
+ *
+ * All three mean "the loop stopped before the model said it was done" — the model itself never got
+ * a chance to summarise, so a silent stop reads as a model that gave up rather than a client that
+ * cut it off.
+ */
+@Serializable
+enum class GenerationExitReason {
+    /** `maxSteps` was reached; the tool loop never produced a final text answer. */
+    STEP_BUDGET_EXHAUSTED,
+
+    /** The per-turn wall-clock budget ([ToolRuntimeLimits.turnBudgetMs]) was reached. */
+    WALL_CLOCK_EXHAUSTED,
+
+    /** The same tool kept repeating; the loop guard force-ended the turn. */
+    LOOP_GUARD_TRIPPED,
 }
 
 private const val TAG_GH_LOOP = "GenHandlerLoop"
@@ -658,6 +824,11 @@ class GenerationLoop(
     // P2-40: plugin prompt contributions are read from the registry each turn so a plugin
     // the model wrote a moment ago is in the prompt on the next request, no restart needed.
     private val pluginRegistry: me.rerere.myagent.plugin.PluginRegistry,
+    /**
+     * 行为记忆（可选）：工具执行完把「做了什么」记进行为流。
+     * 默认 null 让单测/其它构造点不受影响；生产由 DI 注入。
+     */
+    private val behaviorRecorder: me.rerere.myagent.data.behavior.BehaviorRecorder? = null,
 ) {
     fun generateText(
         settings: Settings,
@@ -675,6 +846,12 @@ class GenerationLoop(
         // 条目、界面不动。由 ChatService 组装请求时经 TaskBoundary.shouldFold 判定生成。
         contextDigest: String = "",
         tools: List<Tool> = emptyList(),
+        // The host-tool pool for `ctx.tool(...)`: the built-in surface only. ChatService passes
+        // its built-in list separately because the model surface also carries plugin tools and
+        // a plugin must never be able to call another plugin. null keeps the historical
+        // behaviour (the pool is exactly `tools`), which is correct for callers that never add
+        // plugin tools.
+        hostTools: List<Tool>? = null,
         // 2026-11-07: 每步重建工具面。	ool_open / 	ool_close 改的是激活集，但
         // 	ools 是求值一次传进来的快照，所以同一条消息内激活的 schema 要等到下一条
         // 用户消息才出现（工具面在 handleMessageComplete 构建）。传了这个 provider 之后
@@ -703,7 +880,14 @@ class GenerationLoop(
         // non-waivable floor + the in-memory "allow for this chat" grants (see
         // ToolApprovalPolicy). Default returns false so callers that don't care still get
         // vanilla approval gating.
-        isToolAutoApproved: suspend (toolName: String) -> Boolean = { false },
+        isToolAutoApproved: suspend (toolName: String, args: JsonElement?) -> Boolean = { _, _ -> false },
+        // Durable recovery notes for this conversation: run(s) a previous process left
+        // interrupted, which must reach the model before it repeats an external action.
+        // ChatService reads them from the agent_runs ledger through this peek/ack handshake —
+        // peeked before the first request and cleared only after that request completed, so a
+        // turn that fails or is cancelled cannot lose the note (see RecoveryNoteDelivery).
+        // The default keeps the loop usable in tests and by callers with no ledger.
+        recoveryNoteDelivery: RecoveryNoteDelivery = RecoveryNoteDelivery.noop(),
         // Optional per-call addendum appended to the system prompt. Used by surfaces that
         // need the model to know runtime context (e.g. "you're talking via Telegram, the
         // chat_id is 12345") without polluting the user message body — without this the
@@ -714,12 +898,15 @@ class GenerationLoop(
         conversationModeInjectionIds: Set<Uuid> = emptySet(),
         conversationLorebookIds: Set<Uuid> = emptySet(),
         workspaceCwd: String? = null,
-        // When true, appends a synthetic user instruction after the conversation
-        // messages asking the model to continue from the partial assistant text
-        // left behind by a failed generation. Used by model routing (cross-model
-        // continuation). The synthetic message is request-only: it is never
-        // written back into the visible conversation.
-        continuationFromPartial: Boolean = false,
+        // How this request relates to a trailing ASSISTANT message in [messages]:
+        //  - ResumeInterrupted: a synthetic user instruction asks the model to continue the
+        //    partial assistant text left by a failed generation (model routing);
+        //  - ContinueEditedAssistant: same request shape, but the trailing message is a
+        //    finished reply the user hand-edited, so the output is a NEW assistant message and
+        //    the edit is never merged into (see [AssistantContinuation]).
+        // Either synthetic message is request-only: it is never written back into the visible
+        // conversation.
+        continuation: AssistantContinuation = AssistantContinuation.None,
     ): Flow<GenerationChunk> = flow {
         val provider = model.findProvider(settings.providers) ?: error("Provider not found")
         val providerImpl = providerManager.getProviderByType(provider)
@@ -747,23 +934,28 @@ class GenerationLoop(
 
         val turnStartMs = android.os.SystemClock.elapsedRealtime()
         var loopGuardTripCount = 0
+        // Turn-end accounting (see GenerationChunk.TurnEnded). `stepsExhausted` stays true only
+        // when the `for (stepIndex in 0 until maxSteps)` loop ran out of steps without breaking
+        // out; every early break clears it.
+        var exitReason: GenerationExitReason? = null
+        var stepsExhausted = true
+        // Recovery notes ride the first model request of the turn. That request is not always
+        // step 0 (a turn can resume pending tools first), so this tracks "already peeked" for
+        // the turn rather than keying the peek on the step index — otherwise a resumed-tool turn
+        // silently postpones the note to the user's next message.
+        var recoveryNotesPeeked = false
 
         // P2-40 plugin kernel — the ONE seam where the model's tool surface is extended at
-        // runtime. `tools` here is the caller-assembled built-in surface for this turn; it
-        // doubles as the host-tool pool for `ctx.tool(...)`, deliberately excluding plugin
-        // tools so plugin→plugin recursion is impossible. The registry re-reads the plugin
-        // directory only when its on-disk signature changed, so per-turn cost is one
-        // directory scan, and a plugin written on the previous turn shows up here.
-        pluginRegistry.setHostTools(tools)
-        // 插件的工具面按助手过滤：跑团工具只在助手打开了 trpgStateInjection（= 跑团模式）时
-        // 才出现在 surface 里，日常对话不承担这 4 个 schema 的噪音。
-        val pluginToolList = me.rerere.myagent.data.ai.tools.PluginToolVisibility
-            .forAssistant(pluginRegistry.tools(), assistant)
-        val pluginAdminToolList = me.rerere.myagent.plugin.pluginAdminTools(
-            registry = pluginRegistry,
-            store = pluginRegistry.store,
-            json = json,
-        )
+        // runtime. [hostTools] is the caller-assembled BUILT-IN surface for this turn (plugin
+        // tools live on the surface but never in this pool, so plugin→plugin recursion stays
+        // impossible). The registry re-reads the plugin directory only when its on-disk
+        // signature changed, so per-turn cost is one directory scan.
+        //
+        // Plugin tool schemas themselves arrive through `tools` / `refreshTools` like every
+        // other tool: ChatService assembles them (runtime plugins + the always-on authoring
+        // tools), which is what lets a catalogued turn expose them through
+        // tool_search/tool_open instead of serialising them every request.
+        pluginRegistry.setHostTools(hostTools ?: tools)
 
         for (stepIndex in 0 until maxSteps) {
             // Cancellation checkpoint. Without it the user's "stop" only takes effect at the
@@ -779,6 +971,8 @@ class GenerationLoop(
             val elapsedMs = android.os.SystemClock.elapsedRealtime() - turnStartMs
             if (elapsedMs > ToolRuntimeLimits.turnBudgetMs) {
                 Log.w(TAG, "generateText: wall-clock cap (${ToolRuntimeLimits.turnBudgetMs}ms) hit at step #$stepIndex; force-ending turn")
+                exitReason = GenerationExitReason.WALL_CLOCK_EXHAUSTED
+                stepsExhausted = false
                 break
             }
             // Repeated loop-guard trips mean the model is flailing: it bumps into the
@@ -787,6 +981,8 @@ class GenerationLoop(
             // step is paid for in tokens.
             if (loopGuardTripCount >= MAX_LOOP_GUARD_TRIPS_PER_TURN) {
                 Log.w(TAG, "generateText: loop-guard tripped $loopGuardTripCount times this turn; force-ending")
+                exitReason = GenerationExitReason.LOOP_GUARD_TRIPPED
+                stepsExhausted = false
                 break
             }
 
@@ -801,10 +997,6 @@ class GenerationLoop(
                     // 空集（连 tool_open 都没了，模型连自救都做不到）。空列表一律回退到传入快照。
                     val refreshedTools = refreshTools?.invoke()
                     addAll(if (refreshedTools.isNullOrEmpty()) tools else refreshedTools)
-                    // P2-40: plugins after built-ins (a plugin can never shadow a built-in
-                    // name), admin tools last (always available, even when no plugin loads).
-                    addAll(pluginToolList)
-                    addAll(pluginAdminToolList)
                 }
 
             // Check if we have tool calls ready to continue after user interaction.
@@ -823,6 +1015,7 @@ class GenerationLoop(
                 } == true
                 if (lastHasPending) {
                     Log.i(TAG, "generateText: last message has Pending tools; waiting for approval, not regenerating")
+                    stepsExhausted = false
                     break
                 }
             }
@@ -861,9 +1054,25 @@ class GenerationLoop(
                     // instruction). They must NOT be added to the loop's `messages` var:
                     // generateInternal writes that list back via onUpdateMessages, and
                     // anything in it ends up rendered and persisted in the chat page.
-                    val injections = conversationId
-                        ?.let { ConversationInjections.drain(it) }
-                        .orEmpty()
+                    val injections = buildList {
+                        // Durable notes first: a run interrupted in an earlier process has no
+                        // in-memory injection left, and the model must learn about it before
+                        // it decides to repeat an external action. Peeked once per turn (the
+                        // first request that actually calls the model) so a long tool loop does
+                        // not re-query the ledger on every request.
+                        // Note the peek does NOT clear them: the delivery is acknowledged only
+                        // after the request that carried them completes (below), so a failed or
+                        // cancelled turn leaves the note pending for the next turn.
+                        if (conversationId != null && !recoveryNotesPeeked) {
+                            recoveryNotesPeeked = true
+                            addAll(
+                                recoveryNoteDelivery.notesFor(conversationId.toString()).map { note ->
+                                    "[System notification — recovery] $note"
+                                }
+                            )
+                        }
+                        conversationId?.let { ConversationInjections.drain(it) }?.let(::addAll)
+                    }
                     steered = generateInternal(
                         assistant = assistant,
                         settings = settings,
@@ -906,8 +1115,13 @@ class GenerationLoop(
                         conversationModeInjectionIds = conversationModeInjectionIds,
                         conversationLorebookIds = conversationLorebookIds,
                         workspaceCwd = workspaceCwd,
-                        continuationFromPartial = continuationFromPartial && stepIndex == 0,
+                        continuation = if (stepIndex == 0) continuation else AssistantContinuation.None,
                     )
+                    // The request that carried the recovery notes completed normally, so the
+                    // model has answered it: now (and only now) may the ledger drop them. A
+                    // throw or cancellation above skips this line on purpose. Idempotent, so
+                    // repeating it for later steps of the same turn is a no-op.
+                    if (recoveryNotesPeeked) recoveryNoteDelivery.confirmFirstResponse()
                 } catch (t: Throwable) {
                     // CancellationException is honoured verbatim — stopGeneration has its
                     // own cancelToolByUser path that marks tools cancelled. We only need
@@ -1020,9 +1234,14 @@ class GenerationLoop(
                     continue
                 }
 
-                val toolCalls = messages.last().getTools().filter { !it.isExecuted }
+                // A provider that only emitted a Usage/Finish chunk leaves `messages` exactly
+                // as it was (which is empty for a headless/sub-agent run): `last()` here threw
+                // NoSuchElementException outside the try/catch that wraps generateInternal, so
+                // it escaped the whole flow instead of ending the turn cleanly.
+                val toolCalls = messages.lastOrNull()?.getTools()?.filter { !it.isExecuted }.orEmpty()
                 if (toolCalls.isEmpty()) {
                     // no tool calls, break
+                    stepsExhausted = false
                     break
                 }
 
@@ -1062,7 +1281,9 @@ class GenerationLoop(
                             // resolved set). Costs a DataStore.first() per tool but tools
                             // are typically <5 per turn so the latency is negligible, and
                             // freshness matters for the YOLO toggle / mid-iteration grants.
-                            if (isToolAutoApproved(tool.toolName)) {
+                            // The arguments go with the name so a per-chat grant can be
+                            // bound to the concrete call instead of the whole tool.
+                            if (isToolAutoApproved(tool.toolName, tool.inputAsJson())) {
                                 tool  // leave as Auto so the executor runs it without prompting
                             } else {
                                 hasPendingApproval = true
@@ -1082,7 +1303,11 @@ class GenerationLoop(
 
                 // If any tools were updated to Pending, update the message and break
                 if (updatedTools != toolCalls) {
-                    val lastMessage = messages.last()
+                    val lastMessage = messages.lastOrNull()
+                    if (lastMessage == null) {
+                        stepsExhausted = false
+                        break
+                    }
                     val updatedParts = lastMessage.parts.map { part ->
                         if (part is UIMessagePart.Tool) {
                             updatedTools.find { it.toolCallId == part.toolCallId } ?: part
@@ -1097,6 +1322,7 @@ class GenerationLoop(
                 // If there are pending approvals, break and wait for user
                 if (hasPendingApproval) {
                     Log.i(TAG, "generateText: waiting for tool approval")
+                    stepsExhausted = false
                     break
                 }
 
@@ -1105,7 +1331,7 @@ class GenerationLoop(
                 // Resuming after user interaction - use the resumable tools, plus any Auto
                 // sibling from the same step that never executed because the step broke early
                 // on a Pending tool (#107).
-                toolsToProcess = resumableToolsIncludingUnexecutedAuto(messages.last().getTools())
+                toolsToProcess = resumableToolsIncludingUnexecutedAuto(messages.lastOrNull()?.getTools().orEmpty())
                 Log.i(TAG, "generateText: resuming with ${toolsToProcess.size} resumable tools")
             }
 
@@ -1448,6 +1674,15 @@ class GenerationLoop(
                                     ),
                                 )
                             )
+                            // 行为记忆：成功的工具调用记一条（脱敏/截断/去重都在 recorder 里）。
+                            behaviorRecorder?.recordToolCall(
+                                assistant = assistant,
+                                toolName = toolDef.name,
+                                argsJson = args.toString(),
+                                resultText = (result.singleOrNull() as? UIMessagePart.Text)?.text,
+                                ok = true,
+                                conversationId = conversationId?.toString().orEmpty(),
+                            )
                         }.onFailure {
                             // runCatching also captures CancellationException (e.g. the user
                             // pressed stop mid tool execution). That must propagate, not turn
@@ -1465,6 +1700,14 @@ class GenerationLoop(
                             // user-visible "java.lang.IllegalStateException at ..." walls
                             // for what was usually a one-line "name is required" problem.
                             Log.w(TAG, "tool ${tool.toolName} threw", it)
+                            behaviorRecorder?.recordToolCall(
+                                assistant = assistant,
+                                toolName = toolDef.name,
+                                argsJson = tool.input,
+                                resultText = it.message ?: it.javaClass.simpleName,
+                                ok = false,
+                                conversationId = conversationId?.toString().orEmpty(),
+                            )
                             executedTools += tool.copy(
                                 output = listOf(
                                     UIMessagePart.Text(
@@ -1498,6 +1741,7 @@ class GenerationLoop(
 
             if (executedTools.isEmpty()) {
                 // No results to add (all tools were pending)
+                stepsExhausted = false
                 break
             }
 
@@ -1526,6 +1770,16 @@ class GenerationLoop(
                 messages = compactedMessages
             }
         }
+
+        // The tool loop ran all `maxSteps` iterations without any of the early exits above:
+        // the model never got a chance to summarise, which is exactly the silent-stop case
+        // this chunk exists for. The reason travels out as data; ChatService decides how to
+        // surface it (never as a message — that would enter the conversation JSON and every
+        // later request).
+        if (stepsExhausted && maxSteps > 0) {
+            exitReason = GenerationExitReason.STEP_BUDGET_EXHAUSTED
+        }
+        exitReason?.let { emit(GenerationChunk.TurnEnded(it)) }
 
     }
         .onStart {
@@ -1622,7 +1876,12 @@ class GenerationLoop(
         conversationLorebookIds: Set<Uuid> = emptySet(),
         workspaceCwd: String? = null,
         stepIndex: Int = 0,
-        continuationFromPartial: Boolean = false,
+        /**
+         * See [AssistantContinuation]. [AssistantContinuation.ContinueEditedAssistant] also
+         * changes the merge target: the streamed text must land in a NEW assistant message so
+         * the user's hand-edited reply in the history is never appended to.
+         */
+        continuation: AssistantContinuation = AssistantContinuation.None,
         /**
          * System notices to append after the conversation messages for THIS request only
          * (e.g. a background sub-agent's completion). They join `internalMessages` — the
@@ -1674,12 +1933,21 @@ class GenerationLoop(
             // ride this turn. Budgeted + failure-isolated inside the registry (no hook declared =
             // zero JS work), and it goes into the volatile section so prompt caching survives.
             val pluginHookPrompt = runCatching {
-                pluginRegistry.runHooks("before_turn")
+                pluginRegistry.runHooks("before_turn", namespace = me.rerere.myagent.plugin.PluginKvScope.assistant(assistant.id))
             }.onFailure {
                 android.util.Log.w("GenerationLoop", "plugin before_turn hook failed", it)
             }.getOrDefault("")
             val (stableSystem, volatileSystem) = systemPromptBuilder.buildSections(
                 assistantPrompt = effectiveSystemPrompt,
+                // 宿主身份：应用事实层，优先于用户/助手提示词，解决「模型自称 RikkaHub」。
+                hostIdentityPrompt = HostIdentityPrompt.render(
+                    appPackage = BuildConfig.APPLICATION_ID,
+                    appVersion = BuildConfig.VERSION_NAME,
+                    deviceLabel = "${android.os.Build.BRAND} ${android.os.Build.MODEL} " +
+                        "(Android ${android.os.Build.VERSION.RELEASE}, SDK ${android.os.Build.VERSION.SDK_INT})",
+                    modelName = model.displayName,
+                    assistantName = assistant.name,
+                ),
                 memoryPrompt = memoryPrompt,
                 recentChatsPrompt = recentChatsPrompt,
                 toolPrompts = toolPrompts,
@@ -1694,6 +1962,7 @@ class GenerationLoop(
                     me.rerere.myagent.data.ai.prompts.InteractivePreviewPrompt.render()
                 } else "",
                 pluginHookPrompt = pluginHookPrompt,
+                timePrompt = TimeContextPrompt.render(),
             )
             val systemParts = buildList {
                 if (stableSystem.isNotBlank()) add(UIMessagePart.Text(stableSystem))
@@ -1716,14 +1985,21 @@ class GenerationLoop(
                     isSynthetic = true,
                 ))
             }
-            // Cross-model continuation: when the previous model's generation failed
-            // mid-stream and routing switched to this model, append a synthetic user
-            // instruction so the new model continues from the partial assistant text
-            // instead of starting over. Request-only — never written back to messages.
-            if (continuationFromPartial) {
+            // Continuation: append a synthetic user instruction so the model continues from
+            // the trailing assistant text instead of starting over. The wording differs by
+            // cause — an interrupted stream vs. a reply the user finished editing — because
+            // telling the model its output was "cut off by a network error" when the user
+            // simply edited it primes it to rewrite the edit. Request-only: never written
+            // back to messages.
+            val continuationInstruction = when (continuation) {
+                AssistantContinuation.ResumeInterrupted -> CONTINUATION_INSTRUCTION
+                AssistantContinuation.ContinueEditedAssistant -> EDITED_ASSISTANT_CONTINUATION_INSTRUCTION
+                AssistantContinuation.None -> null
+            }
+            if (continuationInstruction != null) {
                 add(UIMessage(
                     role = MessageRole.USER,
-                    parts = listOf(UIMessagePart.Text(CONTINUATION_INSTRUCTION)),
+                    parts = listOf(UIMessagePart.Text(continuationInstruction)),
                     isSynthetic = true,
                 ))
             }
@@ -1751,6 +2027,18 @@ class GenerationLoop(
 
         val preStreamMessages = messages
         var messages: List<UIMessage> = preStreamMessages
+        // Edited-reply continuation: StreamChunkHandler and handleTextGenerationResult both
+        // merge an assistant result into a trailing ASSISTANT message ("same bubble"), which
+        // for this mode would append the new text onto the message the user just hand-edited
+        // and permanently swallow the edit. Seed an empty assistant message so the reply lands
+        // in a NEW message (a new node downstream) instead. Seeded after `internalMessages` is
+        // assembled — the request must end with the edited text + the synthetic continue turn,
+        // never an empty assistant turn.
+        if (continuation == AssistantContinuation.ContinueEditedAssistant &&
+            messages.lastOrNull()?.role == MessageRole.ASSISTANT
+        ) {
+            messages = messages + UIMessage(role = MessageRole.ASSISTANT, parts = emptyList())
+        }
         val params = TextGenerationParams(
             model = model,
             temperature = assistant.temperature,
@@ -1798,10 +2086,18 @@ class GenerationLoop(
                 var everReceivedMeaningfulOutput = false
                 var continuationsUsed = 0
                 var restartedAfterPartial = false
+                // Truncation continuation (finish_reason = length / max_tokens / incomplete).
+                // Its own budget: see MAX_TRUNCATION_CONTINUATIONS.
+                var truncatedContinuationsUsed = 0
+                // Set when the chunk stream reports Finish; read right before the normal-exit
+                // break. Reset per attempt so a continuation starts with a clean slate.
+                var finishReason: String? = null
                 while (true) {
                     receivedMeaningfulOutput = false
                     receivedAnyChunk = false
-                    val attemptMessages = if (continuationsUsed == 0) {
+                    finishReason = null
+                    val continuedOnce = continuationsUsed > 0 || truncatedContinuationsUsed > 0
+                    val attemptMessages = if (!continuedOnce) {
                         internalMessages
                     } else {
                         continuationRequestMessages(internalMessages, messages)
@@ -1922,7 +2218,7 @@ class GenerationLoop(
                                         )
                                         streamChunkHandler = StreamChunkHandler(model)
                                         onUpdateMessages(messages)
-                                        val delayMs = generationStreamRetryDelayMs(retryAttempt)
+                                        val delayMs = generationStreamRetryDelayMs(retryAttempt, cause)
                                         processingStatus.value = retryStatusText(
                                             context = context,
                                             retryNumber = retryAttempt + 1,
@@ -1950,12 +2246,40 @@ class GenerationLoop(
                                         clearRetryStatus(processingStatus)
                                     }
                                     idleNotifier.onChunk(meaningful)
+                                    if (it is StreamChunk.Finish) finishReason = it.finishReason
                                     messages = streamChunkHandler.handle(messages, it)
                                     onUpdateMessages(messages)
                                 }
                             } finally {
                                 idleWatchdog.cancel()
                             }
+                        }
+                        // Truncated: the stream ended normally but the provider reported it hit
+                        // the output cap (`length` / `max_tokens` / `incomplete`). The half
+                        // answer is valid — continue into the SAME assistant message rather than
+                        // handing it back as if it were complete. Tool-call partials are refused
+                        // by canContinueTruncatedPartial (a tool call must be executed, not
+                        // continued as text).
+                        if (canContinueTruncatedPartial(messages.lastOrNull()) &&
+                            shouldContinueTruncatedReply(
+                                finishReason = finishReason,
+                                receivedMeaningfulOutput = receivedMeaningfulOutput,
+                                continuationsUsed = truncatedContinuationsUsed,
+                            )
+                        ) {
+                            truncatedContinuationsUsed++
+                            processingStatus.value = truncatedContinueStatusText(
+                                context = context,
+                                number = truncatedContinuationsUsed,
+                                max = MAX_TRUNCATION_CONTINUATIONS,
+                            )
+                            Log.w(
+                                TAG,
+                                "streamText: continuing a truncated reply " +
+                                    "($truncatedContinuationsUsed/$MAX_TRUNCATION_CONTINUATIONS, " +
+                                    "finishReason=$finishReason)",
+                            )
+                            continue
                         }
                         // The stream finished normally: leave the attempt loop. Without this the
                         // `while (true)` above immediately re-issues the very same request, so a
@@ -2000,6 +2324,7 @@ class GenerationLoop(
                         ) {
                             restartedAfterPartial = true
                             continuationsUsed = 0
+                            truncatedContinuationsUsed = 0
                             messages = preStreamMessages
                             onUpdateMessages(preStreamMessages)
                             Log.w(
@@ -2021,35 +2346,68 @@ class GenerationLoop(
                         stream = false
                     )
                 )
-                val result = retryGenerationTransportRequest(
-                    maxRetries = params.maxStreamRetries,
-                    onRetry = { retryNumber, failure ->
-                        processingStatus.value = retryStatusText(
+                var nonStreamTruncationsUsed = 0
+                while (true) {
+                    val attemptMessages = if (nonStreamTruncationsUsed == 0) {
+                        internalMessages
+                    } else {
+                        continuationRequestMessages(internalMessages, messages)
+                    }
+                    val result = retryGenerationTransportRequest(
+                        maxRetries = params.maxStreamRetries,
+                        onRetry = { retryNumber, failure ->
+                            processingStatus.value = retryStatusText(
+                                context = context,
+                                retryNumber = retryNumber,
+                                maxRetries = params.maxStreamRetries,
+                                failure = failure,
+                            )
+                        },
+                    ) {
+                        val usageAttribution = conversationId?.let { UsageRunContexts.get(it.toString()) }
+                        withContext(
+                            UsageCallContext(
+                                purpose = usageAttribution?.purpose
+                                    ?: if (stepIndex > 0) UsagePurpose.TOOL_LOOP else UsagePurpose.MAIN,
+                                conversationId = conversationId?.toString(),
+                                assistantId = assistant.id.toString(),
+                                runId = usageAttribution?.runId,
+                                parentRunId = usageAttribution?.parentRunId,
+                            )
+                        ) { providerImpl.generateText(
+                            providerSetting = provider,
+                            messages = attemptMessages,
+                            params = params,
+                        ) }
+                    }
+                    // handleTextGenerationResult merges an ASSISTANT result into the trailing
+                    // ASSISTANT message (text concatenated in place), so a continuation lands in
+                    // the same bubble exactly like the streaming path.
+                    messages = messages.handleTextGenerationResult(result = result, model = model)
+                    onUpdateMessages(messages)
+                    if (canContinueTruncatedPartial(messages.lastOrNull()) &&
+                        shouldContinueTruncatedReply(
+                            finishReason = result.finishReason,
+                            receivedMeaningfulOutput = true,
+                            continuationsUsed = nonStreamTruncationsUsed,
+                        )
+                    ) {
+                        nonStreamTruncationsUsed++
+                        processingStatus.value = truncatedContinueStatusText(
                             context = context,
-                            retryNumber = retryNumber,
-                            maxRetries = params.maxStreamRetries,
-                            failure = failure,
+                            number = nonStreamTruncationsUsed,
+                            max = MAX_TRUNCATION_CONTINUATIONS,
                         )
-                    },
-                ) {
-                    val usageAttribution = conversationId?.let { UsageRunContexts.get(it.toString()) }
-                    withContext(
-                        UsageCallContext(
-                            purpose = usageAttribution?.purpose
-                                ?: if (stepIndex > 0) UsagePurpose.TOOL_LOOP else UsagePurpose.MAIN,
-                            conversationId = conversationId?.toString(),
-                            assistantId = assistant.id.toString(),
-                            runId = usageAttribution?.runId,
-                            parentRunId = usageAttribution?.parentRunId,
+                        Log.w(
+                            TAG,
+                            "generateText(non-stream): continuing a truncated reply " +
+                                "($nonStreamTruncationsUsed/$MAX_TRUNCATION_CONTINUATIONS, " +
+                                "finishReason=${result.finishReason})",
                         )
-                    ) { providerImpl.generateText(
-                        providerSetting = provider,
-                        messages = internalMessages,
-                        params = params,
-                    ) }
+                        continue
+                    }
+                    break
                 }
-                messages = messages.handleTextGenerationResult(result = result, model = model)
-                onUpdateMessages(messages)
             }
         } finally {
             processingStatus.value = null
@@ -2204,11 +2562,10 @@ class GenerationLoop(
                 val kind = ToolOutputPool.detectKind(fullText)
                 val headBudgetTokens = (budget * 0.6).toInt()
                 val tailBudgetTokens = budget - headBudgetTokens
-                val CHARS_PER_TOKEN = 3
                 val preview = ToolOutputPool.smartPreview(
                     fullText = fullText,
-                    headChars = headBudgetTokens * CHARS_PER_TOKEN,
-                    tailChars = tailBudgetTokens * CHARS_PER_TOKEN,
+                    headChars = charsForTokenBudget(fullText, headBudgetTokens, fromEnd = false),
+                    tailChars = charsForTokenBudget(fullText, tailBudgetTokens, fromEnd = true),
                     kind = kind,
                 )
                 val handle = ToolOutputPool.handleOf(fullText)

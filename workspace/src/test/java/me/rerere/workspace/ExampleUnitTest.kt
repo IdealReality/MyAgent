@@ -2,6 +2,7 @@ package me.rerere.workspace
 
 import com.sun.net.httpserver.HttpServer
 import org.junit.Assert.*
+import org.junit.Assume.assumeTrue
 import org.junit.Test
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -88,6 +89,7 @@ class ExampleUnitTest {
 
     @Test
     fun commandRunsInsideWorkspaceFilesDirectory() {
+        assumePosixShell()
         val baseDir = Files.createTempDirectory("workspace-command-test").toFile()
         val manager = WorkspaceManager(baseDir)
         val root = "test-workspace"
@@ -102,6 +104,7 @@ class ExampleUnitTest {
 
     @Test
     fun commandReceivesStdin() {
+        assumePosixShell()
         val baseDir = Files.createTempDirectory("workspace-stdin-test").toFile()
         val manager = WorkspaceManager(baseDir)
         val root = "test-workspace"
@@ -119,6 +122,7 @@ class ExampleUnitTest {
 
     @Test
     fun commandWithoutStdinGetsImmediateEof() {
+        assumePosixShell()
         val baseDir = Files.createTempDirectory("workspace-stdin-eof-test").toFile()
         val manager = WorkspaceManager(baseDir)
         val root = "test-workspace"
@@ -154,6 +158,7 @@ class ExampleUnitTest {
 
     @Test
     fun commandOutputIsTruncatedAtLimit() {
+        assumePosixShell()
         val baseDir = Files.createTempDirectory("workspace-truncate-test").toFile()
         val manager = WorkspaceManager(baseDir)
         val root = "test-workspace"
@@ -205,6 +210,33 @@ class ExampleUnitTest {
         assertTrue(File(linuxDir, "root").isDirectory)
     }
 
+    @Test
+    fun rootfsPatcherRestoresStickyBitOnTempDirs() {
+        val linuxDir = Files.createTempDirectory("rootfs-patch-test").toFile()
+        File(linuxDir, "etc").mkdirs()
+        val tmp = File(linuxDir, "tmp").apply { mkdirs() }.toPath()
+        Files.setAttribute(tmp, "unix:mode", "777".toInt(8))
+
+        RootfsPatcher().patch(linuxDir)
+
+        listOf(tmp, File(linuxDir, "var/tmp").toPath()).forEach { dir ->
+            val mode = Files.getAttribute(dir, "unix:mode") as Int
+            assertEquals("1777", (mode and "7777".toInt(8)).toString(8))
+        }
+    }
+
+    @Test
+    fun rootfsPatcherIgnoresDanglingTempDirLink() {
+        val linuxDir = Files.createTempDirectory("rootfs-patch-test").toFile()
+        File(linuxDir, "etc").mkdirs()
+        File(linuxDir, "var").mkdirs()
+        Files.createSymbolicLink(File(linuxDir, "var/tmp").toPath(), File("/rikkahub-missing/tmp").toPath())
+
+        RootfsPatcher().patch(linuxDir)
+
+        assertTrue(File(linuxDir, "tmp").isDirectory)
+    }
+
     private fun tarGz(vararg entries: TarTestEntry): ByteArray {
         val output = ByteArrayOutputStream()
         GZIPOutputStream(output).use { gzip ->
@@ -247,6 +279,15 @@ class ExampleUnitTest {
         val text = value.toString(8).padStart(length - 1, '0')
         writeString(offset, length, text)
         this[offset + length - 1] = 0
+    }
+
+    /**
+     * The command tests spawn a real POSIX shell -- that is what the device has inside the proot
+     * rootfs. A desktop JVM without `/bin/sh` (Windows) cannot verify anything here, so those
+     * cases are skipped instead of failing for an environment reason.
+     */
+    private fun assumePosixShell() {
+        assumeTrue("/bin/sh is required to spawn workspace commands", File("/bin/sh").canExecute())
     }
 
     private fun Int.paddingSize(): Int = (512 - (this % 512)).let {

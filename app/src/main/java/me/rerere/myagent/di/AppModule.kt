@@ -223,6 +223,7 @@ val appModule = module {
             providerManager = get(),
             filesManager = get(),
             genMediaRepository = get(),
+            vectorStore = get(),
         )
     }
 
@@ -301,6 +302,15 @@ val appModule = module {
     }
 
     single {
+        me.rerere.myagent.data.vector.VectorStore(
+            dao = get<me.rerere.myagent.data.db.AppDatabase>().vectorChunkDao(),
+            runtime = get(),
+            workspaceRepository = get(),
+            settingsStore = get(),
+        )
+    }
+
+    single {
         ChatToolFactory(
             json = get(),
             memoryEngine = get(),
@@ -333,7 +343,10 @@ val appModule = module {
             toolApprovalPreferences = get(),
             workspaceRepository = get(),
             vmRepository = get(),
-            folderRepository = get()
+            folderRepository = get(),
+            agentRunRepository = get(),
+            pluginRegistry = get(),
+            json = get<Json>(),
         )
     }
 

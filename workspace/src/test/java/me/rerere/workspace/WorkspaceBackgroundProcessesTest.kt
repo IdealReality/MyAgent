@@ -6,9 +6,11 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
+import org.junit.Assume.assumeTrue
 import org.junit.Test
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
 import java.nio.file.Files
@@ -147,6 +149,7 @@ class WorkspaceBackgroundProcessesTest {
 
     @Test
     fun `background command output is captured and status reflects completion`() {
+        assumePosixShell()
         val baseDir = Files.createTempDirectory("workspace-bg-test").toFile()
         val manager = WorkspaceManager(baseDir)
         val root = "test-workspace"
@@ -164,6 +167,7 @@ class WorkspaceBackgroundProcessesTest {
 
     @Test
     fun `blocking background command can be killed`() {
+        assumePosixShell()
         val baseDir = Files.createTempDirectory("workspace-bg-kill-test").toFile()
         val manager = WorkspaceManager(baseDir)
         val root = "test-workspace"
@@ -177,6 +181,11 @@ class WorkspaceBackgroundProcessesTest {
         } finally {
             manager.killBackground(root, started.id)
         }
+    }
+
+    /** Same contract as ExampleUnitTest: these two cases need a real POSIX shell to spawn. */
+    private fun assumePosixShell() {
+        assumeTrue("/bin/sh is required to spawn workspace commands", File("/bin/sh").canExecute())
     }
 
     private fun pollUntilFinished(

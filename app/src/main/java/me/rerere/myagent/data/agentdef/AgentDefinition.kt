@@ -75,10 +75,6 @@ data class AgentDefinition(
     @ColumnInfo(name = "mcp_servers")
     val mcpServers: Set<String>? = null,
 
-    /** Enabled skill names (same vocabulary as `Assistant.enabledSkills`). `null` = inherit. */
-    @ColumnInfo(name = "skills")
-    val skills: Set<String>? = null,
-
     /**
      * D9 — the expert's private namespace, a single path segment under
      * `agents/` inside the parent's workspace. Null = no private namespace (the run keeps

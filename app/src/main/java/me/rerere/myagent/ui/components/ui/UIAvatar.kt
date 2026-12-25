@@ -1,5 +1,6 @@
 package me.rerere.myagent.ui.components.ui
 
+import android.content.Context
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -64,6 +65,24 @@ import me.rerere.myagent.ui.hooks.rememberAvatarShape
 import me.rerere.myagent.ui.theme.LocalMonoTheme
 import org.koin.compose.koinInject
 import java.io.File
+
+/**
+ * True when the picked avatar is a GIF. Checks the provider's MIME first, then the magic bytes —
+ * several file managers hand back `application/octet-stream` for .gif files.
+ */
+private fun isGifImage(context: Context, uri: Uri): Boolean {
+    if (context.contentResolver.getType(uri) == "image/gif") return true
+    return runCatching {
+        context.contentResolver.openInputStream(uri)?.use { input ->
+            val header = ByteArray(6)
+            input.read(header) == 6 &&
+                header[0] == 'G'.code.toByte() &&
+                header[1] == 'I'.code.toByte() &&
+                header[2] == 'F'.code.toByte() &&
+                header[3] == '8'.code.toByte()
+        } ?: false
+    }.getOrDefault(false)
+}
 
 @Composable
 fun TextAvatar(
@@ -139,6 +158,23 @@ fun UIAvatar(
         contract = ActivityResultContracts.GetContent()
     ) { uri: Uri? ->
         uri?.let { selectedUri ->
+            if (isGifImage(context, selectedUri)) {
+                // GIF avatars must skip the cropper: UCrop re-encodes its output as a single-frame
+                // PNG, which would flatten the animation. Copy the bytes verbatim into a temp file
+                // named .gif so the stored upload keeps a gif extension/mime, then save it as-is.
+                // The avatar is still shown square via ContentScale.Crop.
+                val gifFile = File(context.appTempFolder, "avatar_pick_${System.currentTimeMillis()}.gif")
+                runCatching {
+                    context.contentResolver.openInputStream(selectedUri)?.use { input ->
+                        gifFile.outputStream().use { output -> input.copyTo(output) }
+                    } ?: error("Failed to open input stream for $selectedUri")
+                    saveAvatarImage(gifFile.toUri())
+                }.onFailure {
+                    it.printStackTrace()
+                }
+                gifFile.delete()
+                return@let
+            }
             val tempFile = File(context.appTempFolder, "avatar_pick_${System.currentTimeMillis()}.jpg")
             runCatching {
                 context.contentResolver.openInputStream(selectedUri)?.use { input ->

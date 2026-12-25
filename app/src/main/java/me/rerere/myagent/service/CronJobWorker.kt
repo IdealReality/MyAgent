@@ -16,7 +16,9 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.myagent.data.agentrun.AgentRun
 import me.rerere.myagent.data.agentrun.AgentRunKind
 import me.rerere.myagent.data.agentrun.AgentRunRepository
 import me.rerere.myagent.data.agentrun.AgentRunStatus
@@ -137,6 +139,160 @@ internal const val MAX_HISTORY_RETENTION = 1000
 internal fun historyRetentionFor(maxRuns: Int?, baseline: Int = 100): Int =
     maxOf(baseline, maxRuns ?: 0).coerceAtMost(MAX_HISTORY_RETENTION)
 
+/** Domain outcome of a fire that parked on an `ask_user` question — not yet a success. */
+internal const val AWAITING_ANSWER_OUTCOME = "awaiting_answer"
+
+/** Domain outcome once the person answered that question: the answer resumed the work. */
+internal const val ANSWERED_RUN_OUTCOME = "success"
+
+/** The envelope `ask_user` returns when no interactive surface exists. */
+private const val ASK_USER_PENDING_MARKER = "ask_user_pending"
+
+/**
+ * True when [messages] still carry an unanswered `ask_user` envelope: the tool result holds the
+ * `ask_user_pending` marker and no answer has been recorded. The conversation is the only durable
+ * record of that question, so both the run outcome and the answered-run reconciliation derive
+ * their verdict from it instead of guessing from the model's prose. Pure so the check can be
+ * unit-tested without a repository.
+ */
+internal fun parksOnQuestion(messages: List<UIMessage>): Boolean =
+    messages.flatMap { message -> message.parts }
+        .filterIsInstance<UIMessagePart.Tool>()
+        .any { tool ->
+            tool.toolName == me.rerere.myagent.data.ai.tools.ToolApprovalPolicy.ASK_USER_TOOL_NAME &&
+                tool.output.filterIsInstance<UIMessagePart.Text>()
+                    .any { part -> part.text.contains(ASK_USER_PENDING_MARKER) }
+        }
+
+/**
+ * Does [row] have to be counted as a success now that its conversation was answered?
+ *
+ * Only rows that are still `awaiting_answer` and belong to an answered conversation: the fire
+ * delivered its work as soon as the answer resumed it. Leaving the row at `awaiting_answer`
+ * permanently undercounts `runs_so_far` (the UI keeps saying "waiting for your answer" after
+ * the answer arrived) and, worse, `countSuccessful` never sees it so a job with `max_runs`
+ * keeps firing past its cap.
+ */
+internal fun shouldMarkAnsweredRunSuccessful(
+    row: ScheduledJobRunEntity,
+    answeredConversationIds: Set<String>,
+): Boolean = row.outcome == AWAITING_ANSWER_OUTCOME &&
+    row.conversationId != null &&
+    row.conversationId in answeredConversationIds
+
+/**
+ * `runs_so_far` / `enabled` for a job after a reconciled success. The count is *derived* from
+ * the authoritative success count (same rule the fire path uses for a normal success), never
+ * incremented, so a replay and a reconciliation together cannot drift past `max_runs`.
+ */
+internal fun ScheduledJobEntity.afterAnsweredRunCounted(successCount: Int): ScheduledJobEntity {
+    val capReached = maxRuns != null && successCount >= maxRuns
+    return copy(
+        runsSoFar = successCount,
+        enabled = if (capReached) false else enabled,
+    )
+}
+
+/**
+ * The slice of cron persistence the answered-run reconciliation needs. An interface (not the
+ * concrete repositories) so the reconciliation is unit-testable on the JVM with a list-backed
+ * fake: flipping a row, re-counting successes and switching the job off must be observed as
+ * one ordered sequence.
+ */
+internal interface CronAnsweredRunStore {
+    suspend fun updateRun(row: ScheduledJobRunEntity)
+    suspend fun countSuccessful(jobId: String): Int
+    suspend fun updateJob(job: ScheduledJobEntity)
+    fun cancelSchedule(jobId: String)
+}
+
+/** Production [CronAnsweredRunStore] over the real Room repositories + WorkManager scheduler. */
+internal class RepositoryCronAnsweredRunStore(
+    private val jobRepo: ScheduledJobRepository,
+    private val runRepo: ScheduledJobRunRepository,
+    private val scheduler: CronJobScheduler,
+) : CronAnsweredRunStore {
+    override suspend fun updateRun(row: ScheduledJobRunEntity) = runRepo.update(row)
+    override suspend fun countSuccessful(jobId: String) = runRepo.countSuccessful(jobId)
+    override suspend fun updateJob(job: ScheduledJobEntity) = jobRepo.update(job)
+    override fun cancelSchedule(jobId: String) = scheduler.cancel(jobId)
+}
+
+/** What one reconciliation pass changed. */
+internal data class CronAnswerReconciliation(
+    /** Domain rows flipped from `awaiting_answer` to `success`. */
+    val flipped: Int,
+    /** The job after re-deriving progress — callers continue with this row, not the stale one. */
+    val job: ScheduledJobEntity,
+)
+
+/**
+ * Count the runs of [job] that were parked on a question and have now been answered.
+ *
+ * [answeredConversationIds] is the evidence: at reply time the caller knows the conversation the
+ * person just answered in; at fire time the caller has already compared each parked run's
+ * conversation with its current `ask_user` state (see [CronJobWorker]). When the cap is reached
+ * the job is switched off *and* its already-enqueued next fire is cancelled, so `max_runs` is not
+ * overshot by one.
+ */
+internal suspend fun reconcileAnsweredCronRuns(
+    store: CronAnsweredRunStore,
+    job: ScheduledJobEntity,
+    recentRuns: List<ScheduledJobRunEntity>,
+    answeredConversationIds: Set<String>,
+): CronAnswerReconciliation {
+    val answered = recentRuns.filter { shouldMarkAnsweredRunSuccessful(it, answeredConversationIds) }
+    if (answered.isEmpty()) return CronAnswerReconciliation(flipped = 0, job = job)
+
+    answered.forEach { row ->
+        store.updateRun(row.copy(outcome = ANSWERED_RUN_OUTCOME, errorMessage = null))
+    }
+    val successCount = store.countSuccessful(job.id)
+    val updated = job.afterAnsweredRunCounted(successCount)
+    store.updateJob(updated)
+    if (!updated.enabled && job.enabled) {
+        store.cancelSchedule(job.id)
+    }
+    return CronAnswerReconciliation(flipped = answered.size, job = updated)
+}
+
+/**
+ * Cron ledger rows carry `jobId:scheduledAtMs` as their domain id (see the `AgentRun.domainId`
+ * contract); the job id itself is a UUID and never contains a colon.
+ */
+internal fun cronJobIdOf(run: AgentRun): String? =
+    if (run.kind != AgentRunKind.Cron.wire) null
+    else run.domainId.substringBeforeLast(':', missingDelimiterValue = "").takeIf { it.isNotBlank() }
+
+/**
+ * The seam ChatService calls when a reply closed a parked `awaiting_answer` ledger row: the
+ * cron domain row must stop saying "waiting for your answer", and the job's success count /
+ * max_runs bookkeeping must catch up. Lives here because this file owns cron's domain
+ * vocabulary; ChatService only knows the ledger.
+ *
+ * Best-effort: a domain-sync failure must never break sending a message.
+ */
+internal object CronAnswerSync : KoinComponent {
+    private val jobRepo: ScheduledJobRepository by inject()
+    private val runRepo: ScheduledJobRunRepository by inject()
+    private val scheduler: CronJobScheduler by inject()
+
+    suspend fun onConversationAnswered(
+        conversationId: Uuid,
+        closedRuns: List<AgentRun>,
+    ): Int = runCatching {
+        val answered = setOf(conversationId.toString())
+        val store = RepositoryCronAnsweredRunStore(jobRepo, runRepo, scheduler)
+        closedRuns.mapNotNull(::cronJobIdOf).distinct().sumOf { jobId ->
+            val job = jobRepo.getById(jobId) ?: return@sumOf 0
+            val rows = runRepo.getRecent(jobId, historyRetentionFor(job.maxRuns))
+            reconcileAnsweredCronRuns(store, job, rows, answered).flipped
+        }
+    }.onFailure {
+        runCatching { Log.w(TAG, "CronAnswerSync failed for conversation $conversationId", it) }
+    }.getOrDefault(0)
+}
+
 /**
  * Tracks which jobs currently have a worker actively running. Prevents two
  * concurrent fires from racing on the same job — the second one writes a
@@ -177,8 +333,15 @@ class CronJobWorker(
         val runRowId = Uuid.random().toString()
 
         try {
-            val job = repo.getById(jobId) ?: return Result.success()
-            if (!job.enabled) return Result.success()
+            val storedJob = repo.getById(jobId) ?: return Result.success()
+            if (!storedJob.enabled) return Result.success()
+
+            // A previous fire of this job may have parked on an ask_user question and been
+            // answered since (possibly while the process was dead, so no reply-time sync ran).
+            // Count it before the bounds check: countSuccessful() is what max_runs is enforced
+            // against, so skipping this lets the job fire past its cap and leaves the history
+            // row lying about "waiting for your answer".
+            val job = reconcileAnsweredRunsBeforeFire(storedJob)
 
             // Bounds re-check (defends against a stale enqueue surviving a job edit).
             if (boundsExpired(job, nowMs)) {
@@ -240,10 +403,15 @@ class CronJobWorker(
             )
 
             val (outcome, errorMessage, convIdMaybe) = when (job.mode) {
-                "llm"    -> runLlm(job)
+                "llm"    -> runLlm(job, ledgerId)
                 "direct" -> runDirect(job)
                 else     -> Triple("failed", "unknown_mode:${job.mode}", null)
             }
+
+            val awaitingAnswer = outcome == "success" &&
+                convIdMaybe != null &&
+                parkedOnQuestion(convIdMaybe)
+            val effectiveOutcome = if (awaitingAnswer) "awaiting_answer" else outcome
 
             runRepo.update(ScheduledJobRunEntity(
                 id = runRowId,
@@ -252,23 +420,31 @@ class CronJobWorker(
                 scheduledAtMs = scheduledAtMs,
                 startedAtMs = nowMs,
                 finishedAtMs = System.currentTimeMillis(),
-                outcome = outcome,
+                outcome = effectiveOutcome,
                 conversationId = convIdMaybe?.toString(),
                 errorMessage = errorMessage?.take(500),
             ))
 
             // Phase 24 — mirror the terminal outcome into the cross-pillar ledger. Cron
-            // outcomes map to: success → succeeded; timed_out / failed / unknown → failed.
-            // (concurrent_skip / skipped_catchup / process_killed_replay never reach here —
-            // they early-return before the ledger row is opened.)
-            agentRunRepo.markTerminal(
-                id = ledgerId,
-                status = if (outcome == "success") AgentRunStatus.succeeded else AgentRunStatus.failed,
-                lastError = if (outcome == "success") null else "$outcome: ${errorMessage.orEmpty()}",
-            )
+            // outcomes map to: success → succeeded; a parked ask_user → awaiting_answer (the
+            // run is alive as a question in a conversation); timed_out / failed / unknown →
+            // failed. (concurrent_skip / skipped_catchup / process_killed_replay never reach
+            // here — they early-return before the ledger row is opened.)
+            if (awaitingAnswer) {
+                // Not terminal: the row stays visible as "waiting for your answer".
+                agentRunRepo.setStatus(ledgerId, AgentRunStatus.awaiting_answer)
+            } else {
+                agentRunRepo.markTerminal(
+                    id = ledgerId,
+                    status = if (effectiveOutcome == "success") AgentRunStatus.succeeded else AgentRunStatus.failed,
+                    lastError = if (effectiveOutcome == "success") null
+                    else "$effectiveOutcome: ${errorMessage.orEmpty()}",
+                )
+            }
 
-            // Failure notification (post once per failure; the existing channel handles dedup)
-            if (outcome != "success") {
+            // Failure notification (post once per failure; the existing channel handles dedup).
+            // A parked question is not a failure: it belongs in the run list, not a red toast.
+            if (!awaitingAnswer && outcome != "success") {
                 postFailureNotification(job.id, job.name, "$outcome: ${errorMessage.orEmpty()}")
             }
 
@@ -279,7 +455,7 @@ class CronJobWorker(
                 // Derive runsSoFar from the authoritative success-count query (post-update,
                 // so the final outcome is already committed) rather than incrementing the
                 // cached field — this avoids runsSoFar drift after a replay.
-                val newRunsSoFar = if (outcome == "success") runRepo.countSuccessful(job.id)
+                val newRunsSoFar = if (effectiveOutcome == "success") runRepo.countSuccessful(job.id)
                                    else job.runsSoFar
                 val maxReached = job.maxRuns != null && newRunsSoFar >= job.maxRuns
                 val updated = job.copy(
@@ -318,7 +494,62 @@ class CronJobWorker(
         return false
     }
 
-    private suspend fun runLlm(job: ScheduledJobEntity): Triple<String, String?, Uuid?> {
+    /**
+     * True when the run parked itself on an `ask_user` call: the tool result carries the
+     * `ask_user_pending` envelope and no answer has been recorded. The conversation is the
+     * only durable record of that question, so the ledger status is derived from it instead
+     * of being guessed from the model's prose.
+     */
+    private suspend fun parkedOnQuestion(conversationId: Uuid): Boolean = runCatching {
+        conversationRepo.getConversationById(conversationId)
+            ?.let { parksOnQuestion(it.currentMessages) }
+            ?: false
+    }.getOrDefault(false)
+
+    /**
+     * Fire-time safety net for [CronAnswerSync]: the reply-time sync only runs when ChatService
+     * closed the ledger row, which misses two real cases — the answer arrived while the process
+     * was dead, or the ledger row was evicted before the reply. The only durable evidence left is
+     * the conversation itself, so a parked run whose conversation still exists and no longer
+     * holds a pending `ask_user` envelope was answered.
+     *
+     * A deleted conversation is NOT evidence of an answer: the row stays parked rather than
+     * inflating the success count that `max_runs` is enforced against. Best-effort: a
+     * reconciliation failure must not stop the fire that is due.
+     */
+    private suspend fun reconcileAnsweredRunsBeforeFire(job: ScheduledJobEntity): ScheduledJobEntity {
+        return runCatching {
+            val rows = runRepo.getRecent(job.id, historyRetentionFor(job.maxRuns))
+            val parkedConversationIds = rows
+                .filter { it.outcome == AWAITING_ANSWER_OUTCOME }
+                .mapNotNull { it.conversationId }
+                .distinct()
+            if (parkedConversationIds.isEmpty()) return@runCatching job
+            val answered = parkedConversationIds.filterTo(mutableSetOf()) { conversationId ->
+                val id = runCatching { Uuid.parse(conversationId) }.getOrNull()
+                    ?: return@filterTo false
+                answeredSinceParked(id)
+            }
+            if (answered.isEmpty()) return@runCatching job
+            reconcileAnsweredCronRuns(
+                store = RepositoryCronAnsweredRunStore(repo, runRepo, scheduler),
+                job = job,
+                recentRuns = rows,
+                answeredConversationIds = answered,
+            ).job
+        }.onFailure {
+            Log.w(TAG, "reconcileAnsweredRunsBeforeFire failed for ${job.id}", it)
+        }.getOrDefault(job)
+    }
+
+    /** Conversation still exists and its `ask_user` envelope is no longer pending. */
+    private suspend fun answeredSinceParked(conversationId: Uuid): Boolean = runCatching {
+        val conversation = conversationRepo.getConversationById(conversationId)
+            ?: return@runCatching false
+        !parksOnQuestion(conversation.currentMessages)
+    }.getOrDefault(false)
+
+    private suspend fun runLlm(job: ScheduledJobEntity, ledgerId: String): Triple<String, String?, Uuid?> {
         val prompt = job.prompt ?: return Triple("failed", "missing_prompt_for_llm_mode", null)
         val assistantUuid = runCatching { Uuid.parse(job.assistantId) }.getOrNull()
             ?: return Triple("failed", "bad_assistant_id:${job.assistantId}", null)
@@ -329,6 +560,12 @@ class CronJobWorker(
             newConversation = true,
         ).copy(title = "[Scheduled] ${job.name}")
         conversationRepo.insertConversation(conv)
+        // Phase 24 — bind the ledger row to the conversation the moment the conversation
+        // exists, not after the run. The old after-the-run bind meant a process kill mid-run
+        // left the ledger row with no conversation id, so the boot-recovery sweep had nowhere
+        // to deliver its "verify before repeating" note: the interrupted side effect was
+        // re-run blindly on the next fire. Best-effort, like every ledger write.
+        agentRunRepo.attachConversationId(ledgerId, conv.id.toString())
         chatService.initializeConversation(conv.id)
         HeadlessConversations.mark(conv.id)
         try {

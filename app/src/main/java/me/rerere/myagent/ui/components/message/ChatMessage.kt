@@ -86,6 +86,8 @@ import me.rerere.ai.ui.UIMessageAnnotation
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.isEmptyUIMessage
 import me.rerere.hugeicons.HugeIcons
+import me.rerere.myagent.data.trpg.auditTrpgRollClaim
+import me.rerere.myagent.data.trpg.splitTrpgDialogue
 import me.rerere.hugeicons.stroke.ArrowDown01
 import me.rerere.hugeicons.stroke.ArrowUp01
 import me.rerere.hugeicons.stroke.File02
@@ -556,6 +558,63 @@ private fun MessagePartsBlock(
                         // 让前后两段 assistant 在视觉上是同一条连续消息。
                         val renderedAsInterjection =
                             !renderedAsWebviewCard && role != MessageRole.USER && InterjectionCard(part)
+                        // 跑团助手：把 `**名字**：台词` 拆成多个角色块。日常助手不启用，
+                        // 所以普通的 `**粗体**：说明` 不会被误认成台词。
+                        // 正则变换每个可重组周期都跑一遍纯属浪费：文本与助手正则没变就复用上次结果。
+                        // 长消息 + 多条正则时这一步是可观的纯 CPU 开销，而它只在正文文本变化时才需要重算。
+                        val messageText = remember(part.text, assistant?.id, assistant?.regexes) {
+                            part.text.replaceRegexes(
+                                assistant = assistant,
+                                scope = AssistantAffectScope.ASSISTANT,
+                                visual = true,
+                            )
+                        }
+                        // 流式中不拆台词、不审计：`**名字**：` 还没写完时拆分会抖动，
+                        // 骰值审计也要等消息落定才有意义。
+                        val dialogueBlocks = remember(messageText, assistant?.trpgStateInjection, loading) {
+                            if (!loading && assistant?.trpgStateInjection == true) {
+                                splitTrpgDialogue(messageText)
+                            } else {
+                                null
+                            }
+                        }
+                        val rollAuditNotice = remember(messageText, parts, assistant?.trpgStateInjection, loading) {
+                            if (!loading && assistant?.trpgStateInjection == true) {
+                                auditTrpgRollClaim(
+                                    text = messageText,
+                                    hasDiceToolResult = parts.any { part ->
+                                        part is UIMessagePart.Tool &&
+                                            part.toolName == "trpg_dice" &&
+                                            part.isExecuted
+                                    },
+                                )
+                            } else {
+                                null
+                            }
+                        }
+                        val renderBody: @Composable (Modifier) -> Unit = { bodyModifier ->
+                            Column(modifier = bodyModifier) {
+                                if (dialogueBlocks != null) {
+                                    TrpgDialogue(
+                                        blocks = dialogueBlocks,
+                                        onClickCitation = handleClickCitation,
+                                    )
+                                } else {
+                                    MarkdownBlock(
+                                        content = messageText,
+                                        onClickCitation = handleClickCitation,
+                                    )
+                                }
+                                rollAuditNotice?.let { notice ->
+                                    Text(
+                                        text = "⚠ $notice",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(top = 6.dp),
+                                    )
+                                }
+                            }
+                        }
                         val textContent = @Composable {
                             if (role == MessageRole.USER) {
                                 // Long pasted prompts collapse to a preview. The chevron
@@ -605,27 +664,12 @@ private fun MessagePartsBlock(
                                         },
                                     ) {
                                         Column(modifier = Modifier.padding(8.dp)) {
-                                            MarkdownBlock(
-                                                content = part.text.replaceRegexes(
-                                                    assistant = assistant,
-                                                    scope = AssistantAffectScope.ASSISTANT,
-                                                    visual = true,
-                                                ),
-                                                onClickCitation = handleClickCitation,
-                                            )
+                                            renderBody(Modifier)
                                         }
                                     }
                                 } else {
-                                    MarkdownBlock(
-                                        content = part.text.replaceRegexes(
-                                            assistant = assistant,
-                                            scope = AssistantAffectScope.ASSISTANT,
-                                            visual = true,
-                                        ),
-                                        onClickCitation = handleClickCitation,
-                                        // 同上：流式中不做高度动画，结束后恢复。
-                                        modifier = if (loading) Modifier else Modifier.animateContentSize()
-                                    )
+                                    // 同上：流式中不做高度动画，结束后恢复。
+                                    renderBody(if (loading) Modifier else Modifier.animateContentSize())
                                 }
                             }
                         }

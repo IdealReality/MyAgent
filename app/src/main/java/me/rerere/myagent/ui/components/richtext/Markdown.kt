@@ -221,10 +221,13 @@ private fun MarkdownPreview() {
     }
 }
 
-private data class MarkdownParseResult(
+internal data class MarkdownParseResult(
+    /** 真正送进 markdown 库的正文：公式已归一，围栏头里的卡名已摘掉。 */
     val preprocessed: String,
     val astTree: ASTNode,
     val hasHtml: Boolean,
+    /** 围栏头里的卡名，按 fence 出现顺序；HTML 管线把它贴到对应的 `<pre>` 上。 */
+    val cardTitles: List<String?> = emptyList(),
 )
 
 private fun ASTNode.containsHtml(): Boolean {
@@ -240,14 +243,148 @@ private fun ASTNode.containsHtml(): Boolean {
  */
 private val CARD_FENCE_REGEX = Regex("(?m)^\\s{0,3}(?:```|~~~)(?:html|svg|interactive)\\s+\\S")
 
-private fun parseMarkdown(content: String): MarkdownParseResult {
-    val preprocessed = preProcess(content)
+/**
+ * 把 fence 头里的卡名摘出来：```html 情报卡 → 语言 html ＋ 卡名「情报卡」。
+ *
+ * 返回「去掉卡名的正文」与「按 fence 顺序排列的卡名」。卡名必须在送进 markdown 库之前就拿掉：
+ * 库只会把 info 首词当语言，多出来的词要么被丢掉、要么把 language class 弄脏。
+ */
+internal fun stripFenceTitles(content: String): Pair<String, List<String?>> {
+    val titles = mutableListOf<String?>()
+    val out = StringBuilder()
+    var open: String? = null
+    for (line in content.split("\n")) {
+        val trimmed = line.trimStart()
+        val marker = when {
+            trimmed.startsWith("```") -> "```"
+            trimmed.startsWith("~~~") -> "~~~"
+            else -> null
+        }
+        if (open == null) {
+            if (marker != null) {
+                open = marker
+                val info = trimmed.removePrefix(marker).trim()
+                if (info.isEmpty()) {
+                    titles.add(null)
+                    out.append(line)
+                } else {
+                    val parts = info.split(WHITESPACE_REGEX, limit = 2)
+                    val lang = parts.first()
+                    val rawTitle = parts.getOrNull(1)?.trim()
+                    val cardTitle = rawTitle
+                        ?.trim('#', '[', ']', '{', '}', ' ')
+                        ?.takeIf { it.isNotEmpty() }
+                    titles.add(cardTitle)
+                    out.append(line.take(line.length - trimmed.length))
+                        .append(marker)
+                        .append(lang)
+                }
+            } else {
+                out.append(line)
+            }
+        } else {
+            if (marker == open && trimmed.removePrefix(open).isBlank()) open = null
+            out.append(line)
+        }
+        out.append("\n")
+    }
+    return out.toString().removeSuffix("\n") to titles
+}
+
+/**
+ * 解析一条消息正文（纯函数，不含 Compose 状态）。卡名围栏在解析前就摘掉，这样 AST 与
+ * HTML 管线共用同一棵树 —— 旧实现先在这里解析一次、HTML 路径再整段解析一次。
+ */
+internal fun parseMarkdown(content: String): MarkdownParseResult {
+    val (source, cardTitles) =
+        if (CARD_FENCE_REGEX.containsMatchIn(content)) stripFenceTitles(content)
+        else content to emptyList()
+    val preprocessed = preProcess(source)
     val astTree = parser.buildMarkdownTreeFromString(preprocessed)
     return MarkdownParseResult(
-        preprocessed,
-        astTree,
-        astTree.containsHtml() || CARD_FENCE_REGEX.containsMatchIn(preprocessed),
+        preprocessed = preprocessed,
+        astTree = astTree,
+        hasHtml = astTree.containsHtml() || CARD_FENCE_REGEX.containsMatchIn(preprocessed),
+        cardTitles = cardTitles,
     )
+}
+
+/**
+ * 解析结果的进程内 LRU。
+ *
+ * 为什么需要：消息列表靠 LazyColumn，滚出视口就 dispose、滚回来重新 compose。没有缓存时
+ * 每一次「上下拖拽」都为沿途每条消息重做一遍 markdown 解析 + Jsoup 文档构建；实测（桌面
+ * JVM，热态）一条 0.5~6 KB 的正文解析要 1.8~4 ms，手机上还要再乘几倍。一次惯性滑行要
+ * 新 compose 好几条，这份成本直接落在主线程的帧预算里。缓存过后，第二次经过只需要渲染。
+ *
+ * 边界：按条数与正文总字数双限。AST 的内存大约是正文的数倍，所以总字数上限按 400k 字
+ * （约 100 条普通回复）给，单条超限的不进缓存。
+ */
+internal object MarkdownParseCache {
+    private const val MAX_ENTRIES = 48
+    private const val MAX_SOURCE_CHARS = 400_000
+
+    private val entries = object : LinkedHashMap<String, MarkdownParseResult>(MAX_ENTRIES, 0.75f, true) {
+        override fun removeEldestEntry(
+            eldest: MutableMap.MutableEntry<String, MarkdownParseResult>
+        ): Boolean = false // 手动按字数淘汰，见 put()
+    }
+
+    private var totalChars = 0
+    private var hits = 0
+    private var misses = 0
+
+    @Synchronized
+    fun get(content: String): MarkdownParseResult? {
+        val hit = entries[content]
+        if (hit != null) hits++ else misses++
+        return hit
+    }
+
+    fun getOrParse(content: String): MarkdownParseResult {
+        get(content)?.let { return it }
+        return parseMarkdown(content).also { put(content, it) }
+    }
+
+    /** 后台预热：已经有结果就什么都不做。命中率不是正确性要求，所以允许与主线程重复解析一次。 */
+    fun prewarm(content: String) {
+        if (get(content) != null) return
+        put(content, parseMarkdown(content))
+    }
+
+    @Synchronized
+    private fun put(content: String, result: MarkdownParseResult) {
+        if (content.length > MAX_SOURCE_CHARS) return
+        if (entries.put(content, result) == null) {
+            totalChars += content.length
+        }
+        if (entries.size <= 1) return
+        val iterator = entries.entries.iterator()
+        while (totalChars > MAX_SOURCE_CHARS && iterator.hasNext()) {
+            val entry = iterator.next()
+            if (entry.key == content) continue
+            totalChars -= entry.key.length
+            iterator.remove()
+        }
+        while (entries.size > MAX_ENTRIES) {
+            val eldest = entries.entries.iterator()
+            if (!eldest.hasNext()) break
+            val entry = eldest.next()
+            totalChars -= entry.key.length
+            eldest.remove()
+        }
+    }
+
+    @Synchronized
+    internal fun clearForTest() {
+        entries.clear()
+        totalChars = 0
+        hits = 0
+        misses = 0
+    }
+
+    @Synchronized
+    internal fun statsForTest(): Triple<Int, Int, Int> = Triple(entries.size, hits, misses)
 }
 
 @OptIn(FlowPreview::class)
@@ -258,7 +395,7 @@ fun MarkdownBlock(
     style: TextStyle = LocalTextStyle.current,
     onClickCitation: (String) -> Unit = {}
 ) {
-    var (data, setData) = remember { mutableStateOf(parseMarkdown(content)) }
+    var (data, setData) = remember { mutableStateOf(MarkdownParseCache.getOrParse(content)) }
 
     // 监听内容变化，重新解析AST树
     // 这里在后台线程解析AST树, 防止频繁更新的时候掉帧
@@ -271,15 +408,17 @@ fun MarkdownBlock(
             // 几十次解析合并成约 12 次；sample 只在窗口内有新值时才发射，窗口末尾
             // 发射的也是最新值，所以尾部内容最多晚 80ms 渲染，不会丢字。
             .sample(80)
-            .mapLatest { parseMarkdown(it) }
+            .mapLatest { MarkdownParseCache.getOrParse(it) }
             .catch { exception -> Log.e(TAG, "MarkdownBlock: failed to parse markdown", exception) }
             .flowOn(Dispatchers.Default)
             .collect { setData(it) }
     }
 
     if (data.hasHtml) {
+        // 把已经解析好的 AST 一起带过去：HTML 管线只用它生成 HTML，不再整段重解析一次。
         MarkdownNew(
             content = content,
+            parsed = data,
             modifier = modifier,
             style = style,
             onClickCitation = onClickCitation,
@@ -821,7 +960,21 @@ private fun Paragraph(
             else Modifier
         )
     ) {
-        val annotatedString = remember(content, enableLatexRendering, latexColorArgb) {
+        // colorScheme / textStyle / density 必须进 key：行内代码与链接的 SpanStyle 直接
+        // 取自 MaterialTheme.colorScheme.primary，一旦把 AnnotatedString 缓存成与主题无关
+        // 的常量，切到暗色后正文跟着 composition local 变白，行内代码却还是亮色主题的
+        // primary（mono 下是 #111111），在深色气泡上等于隐形。
+        // latexColorArgb 不能单独当哨兵：Surface 用带 alpha 的容器色时 contentColorFor
+        // 返回 Unspecified，toArgb() 恒为同一个值，主题切换时不会触发重建。
+        val annotatedString = remember(
+            content,
+            enableLatexRendering,
+            latexColorArgb,
+            colorScheme,
+            textStyle,
+            density,
+            trim,
+        ) {
             buildAnnotatedString {
                 node.children.fastForEach { child ->
                     appendMarkdownNodeContent(

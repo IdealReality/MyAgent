@@ -30,7 +30,9 @@ fun startWebServer(
             allowHeader(HttpHeaders.ContentType)
             allowHeader(HttpHeaders.Authorization)
             allowNonSimpleContentTypes = true
-            anyHost()
+            allowOrigins { origin -> origin != "null" }
+            // The default allowSameOrigin preserves local/LAN UI access without allowing
+            // arbitrary websites to read or mutate the device API.
             anyMethod()
         }
         install(SSE)

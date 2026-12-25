@@ -7,20 +7,16 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
-import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -34,28 +30,19 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SmallFloatingActionButton
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
-import androidx.compose.ui.draw.alpha
-import androidx.compose.ui.draw.scale
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
-import androidx.compose.ui.platform.LocalHapticFeedback
-import sh.calvin.reorderable.ReorderableItem
-import sh.calvin.reorderable.rememberReorderableLazyListState
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
@@ -64,7 +51,6 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.compose.ui.text.font.FontWeight
 import com.composables.icons.lucide.Globe
 import com.composables.icons.lucide.Lucide
 import com.composables.icons.lucide.X
@@ -76,8 +62,6 @@ import me.rerere.hugeicons.stroke.Delete01
 import me.rerere.hugeicons.stroke.Download01
 import me.rerere.hugeicons.stroke.MoreVertical
 import me.rerere.hugeicons.stroke.Puzzle
-import me.rerere.myagent.data.datastore.SkillGroup
-import me.rerere.myagent.data.datastore.SkillGroupRules
 import me.rerere.myagent.data.files.SkillFrontmatterParser
 import me.rerere.myagent.data.files.SkillMetadata
 import me.rerere.myagent.Screen
@@ -90,12 +74,19 @@ import me.rerere.myagent.ui.theme.CustomColors
 import me.rerere.myagent.utils.plus
 import org.koin.androidx.compose.koinViewModel
 
+/**
+ * The skill library, grouped by **category**.
+ *
+ * There is no per-skill switch and no user-defined group: a skill's category comes from its
+ * `SKILL.md` frontmatter (`category:`), and every installed skill is callable by the model
+ * through `skill_search` / `use_skill`. Grouping here is therefore a read-only view of what
+ * the progressive loader will offer, not a permission gate.
+ */
 @Composable
 fun SkillsPage() {
     val navController = LocalNavController.current
     val vm = koinViewModel<SkillsVM>()
     val skills by vm.skills.collectAsStateWithLifecycle()
-    val groups by vm.skillGroups.collectAsStateWithLifecycle()
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     val toaster = LocalToaster.current
     val context = LocalContext.current
@@ -103,118 +94,24 @@ fun SkillsPage() {
     var showImportDialog by rememberSaveable { mutableStateOf(false) }
     var showCatalog by rememberSaveable { mutableStateOf(false) }
     var deleteTarget by remember { mutableStateOf<SkillMetadata?>(null) }
-    // Group management UI state. `groupEditor` is null when closed, New when creating, or
-    // Edit(group) when renaming / re-picking members.
-    var groupEditor by remember { mutableStateOf<GroupEditorTarget?>(null) }
-    var deleteGroupTarget by remember { mutableStateOf<SkillGroup?>(null) }
-    var deleteGroupSkillsToo by remember { mutableStateOf(false) }
 
-    val byName = remember(skills) { skills.associateBy { it.name } }
-    // Core (auto_load) skills get their own locked section: they are the system persona and
-    // cannot be grouped or disabled (see SkillGroupRules.canGroupSkill).
-    val coreSkills = remember(skills) { skills.filter { it.autoLoad } }
-    val groupableSkills = remember(skills) { skills.filter { SkillGroupRules.canGroupSkill(it.name) } }
-
-    // ---- Drag-to-reorder ----------------------------------------------------
-    // `groups`/`order` come from settings; `localGroups`/`localOrder` are the live list the
-    // drag mutates. Persisting on drag-stop (not on every onMove frame) keeps the write
-    // atomic and avoids index drift between the async settings write and the pointer.
-    val settings by vm.settings.collectAsStateWithLifecycle()
-    val assistants = settings.assistants
-    var localGroups by remember { mutableStateOf(groups) }
-    var localOrder by remember { mutableStateOf(settings.skillOrder) }
-    var dragging by remember { mutableStateOf(false) }
-    LaunchedEffect(groups) { if (!dragging) localGroups = groups }
-    LaunchedEffect(settings.skillOrder) { if (!dragging) localOrder = settings.skillOrder }
-
-    val ungroupedSkills = remember(skills, localGroups, localOrder) {
-        val grouped = SkillGroupRules.groupedSkillNames(localGroups)
-        val raw = skills.filter { !it.autoLoad && it.name !in grouped }
-        val ordered = SkillGroupRules.orderSkillNames(raw.map { it.name }, localOrder)
-        ordered.mapNotNull { byName[it] }
-    }
-
-    val rows = remember(coreSkills, localGroups, ungroupedSkills, byName, skills) {
+    val rows = remember(skills) {
         buildList {
-            // Fixed rows first: the LazyColumn's absolute index is what the reorder
-            // callback reports, so every rendered item must correspond to one row here.
-            if (skills.isEmpty()) add(SkillRow.EmptyState)
-            add(SkillRow.NewGroup)
-            if (coreSkills.isNotEmpty()) {
-                add(SkillRow.CoreHeader)
-                coreSkills.forEach { add(SkillRow.CoreSkill(it)) }
-            }
-            localGroups.forEach { group ->
-                add(SkillRow.GroupHeader(group))
-                val members = group.skillNames.mapNotNull { byName[it] }
-                if (members.isEmpty()) {
-                    add(SkillRow.GroupEmpty(group))
-                } else {
-                    members.forEach { add(SkillRow.Member(group.id, it)) }
-                }
-            }
-            if (ungroupedSkills.isNotEmpty()) {
-                add(SkillRow.UngroupedHeader)
-                ungroupedSkills.forEach { add(SkillRow.UngroupedSkill(it)) }
-            }
-        }
-    }
-
-    val lazyListState = rememberLazyListState()
-    val haptic = LocalHapticFeedback.current
-
-    fun persistOrder() {
-        vm.setSkillLayout(
-            groupOrder = localGroups.map { it.id },
-            memberOrders = localGroups.associate { it.id to it.skillNames },
-            ungroupedOrder = ungroupedSkills.map { it.name },
-        )
-    }
-
-    val reorderableState = rememberReorderableLazyListState(lazyListState) { from, to ->
-        val a = rows.getOrNull(from.index) ?: return@rememberReorderableLazyListState
-        val b = rows.getOrNull(to.index) ?: return@rememberReorderableLazyListState
-        when {
-            a is SkillRow.GroupHeader -> {
-                // Accept a drop anywhere inside another group: its header, an empty
-                // placeholder, or one of its members. Anything else (core section,
-                // ungrouped section) is not a valid destination for a group header.
-                val targetId = when (b) {
-                    is SkillRow.GroupHeader -> b.group.id
-                    is SkillRow.Member -> b.groupId
-                    is SkillRow.GroupEmpty -> b.group.id
-                    else -> null
-                }
-                if (targetId != null && targetId != a.group.id) {
-                    val gi = localGroups.indexOfFirst { it.id == a.group.id }
-                    val gj = localGroups.indexOfFirst { it.id == targetId }
-                    if (gi >= 0 && gj >= 0) {
-                        localGroups = SkillGroupRules.moveGroup(localGroups, gi, gj)
-                    }
-                }
-            }
-
-            a is SkillRow.Member && b is SkillRow.Member && a.groupId == b.groupId -> {
-                localGroups = localGroups.map { g ->
-                    if (g.id != a.groupId) g else {
-                        val i = g.skillNames.indexOf(a.skill.name)
-                        val j = g.skillNames.indexOf(b.skill.name)
-                        if (i < 0 || j < 0) g else {
-                            g.copy(skillNames = SkillGroupRules.moveInList(g.skillNames, i, j))
-                        }
-                    }
-                }
-            }
-
-            a is SkillRow.UngroupedSkill && b is SkillRow.UngroupedSkill -> {
-                val i = ungroupedSkills.indexOfFirst { it.name == a.skill.name }
-                val j = ungroupedSkills.indexOfFirst { it.name == b.skill.name }
-                if (i >= 0 && j >= 0) {
-                    localOrder = SkillGroupRules.moveInList(
-                        ungroupedSkills.map { it.name }, i, j,
+            if (skills.isEmpty()) add(SkillLibraryRow.EmptyState)
+            skills.groupBy { it.category }
+                .entries
+                // System categories first (they ship with the app), then alphabetical.
+                .sortedWith(
+                    compareBy(
+                        { if (it.value.any { skill -> skill.isBundled }) 0 else 1 },
+                        { it.key },
                     )
+                )
+                .forEach { (category, members) ->
+                    add(SkillLibraryRow.Header(category, members))
+                    members.sortedWith(compareBy({ !it.isBundled }, { it.name }))
+                        .forEach { add(SkillLibraryRow.Skill(it)) }
                 }
-            }
         }
     }
 
@@ -256,7 +153,6 @@ fun SkillsPage() {
     ) { innerPadding ->
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
-            state = lazyListState,
             contentPadding = innerPadding + PaddingValues(
                 start = 16.dp,
                 end = 16.dp,
@@ -265,133 +161,65 @@ fun SkillsPage() {
             ),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            // One flat row model so group headers and their members live in the same
-            // LazyColumn: drag can then compare rows[from]/rows[to] and only accept a move
-            // inside the same kind (header↔header, member↔member of one group, ungrouped↔
-            // ungrouped). Core skills are rendered as rows too but never accept a move.
-            items(rows, key = { it.key }) { row ->
-                ReorderableItem(state = reorderableState, key = row.key) { isDragging ->
-                    val dragHandle: Modifier = when (row) {
-                        is SkillRow.EmptyState,
-                        is SkillRow.NewGroup,
-                        is SkillRow.CoreHeader,
-                        is SkillRow.CoreSkill,
-                        is SkillRow.GroupEmpty,
-                        -> Modifier
-
-                        else -> Modifier.longPressDraggableHandle(
-                            onDragStarted = {
-                                dragging = true
-                                haptic.performHapticFeedback(HapticFeedbackType.GestureThresholdActivate)
-                            },
-                            onDragStopped = {
-                                dragging = false
-                                persistOrder()
-                                haptic.performHapticFeedback(HapticFeedbackType.GestureEnd)
-                            },
+            item(key = "loader-note") {
+                Card(colors = CustomColors.cardColorsOnSurfaceContainer) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(
+                            text = stringResource(R.string.skills_page_progressive_title),
+                            style = MaterialTheme.typography.titleSmallEmphasized,
                         )
-                    }
-                    val reveal = Modifier
-                        .fillMaxWidth()
-                        .scale(if (isDragging) 0.97f else 1f)
-                        .then(dragHandle)
-
-                    when (row) {
-                        is SkillRow.EmptyState -> Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(vertical = 48.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(12.dp),
-                        ) {
-                            Icon(
-                                imageVector = HugeIcons.Puzzle,
-                                contentDescription = null,
-                                modifier = Modifier.size(48.dp),
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                            Text(
-                                text = stringResource(R.string.skills_page_empty_title),
-                                style = MaterialTheme.typography.bodyLarge,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                            Text(
-                                text = stringResource(R.string.skills_page_empty_hint),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-
-                        is SkillRow.NewGroup -> OutlinedButton(
-                            onClick = { groupEditor = GroupEditorTarget.New },
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Icon(
-                                imageVector = HugeIcons.Add01,
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp),
-                            )
-                            Text(
-                                text = stringResource(R.string.skills_page_new_group),
-                                modifier = Modifier.padding(start = 8.dp),
-                            )
-                        }
-
-                        is SkillRow.CoreHeader -> SectionHeader(
-                            title = stringResource(R.string.skills_page_group_core),
-                            subtitle = stringResource(R.string.skills_page_group_core_hint),
-                        )
-
-                        is SkillRow.CoreSkill -> SkillCard(
-                            skill = row.skill,
-                            onClick = { navController.navigate(Screen.SkillDetail(row.skill.name)) },
-                            onDelete = { deleteTarget = row.skill },
-                            modifier = reveal,
-                        )
-
-                        is SkillRow.GroupHeader -> GroupHeader(
-                            group = row.group,
-                            assistants = assistants,
-                            onToggle = { vm.setGroupEnabled(row.group.id, it) },
-                            onEdit = { groupEditor = GroupEditorTarget.Edit(row.group) },
-                            onOwnerChange = { owner -> vm.setGroupOwner(row.group.id, owner) },
-                            onDelete = { withSkills ->
-                                deleteGroupSkillsToo = withSkills
-                                deleteGroupTarget = row.group
-                            },
-                            modifier = reveal,
-                        )
-
-                        is SkillRow.GroupEmpty -> Text(
-                            text = stringResource(R.string.skills_page_group_empty),
+                        Text(
+                            text = stringResource(R.string.skills_page_progressive_hint),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(start = 4.dp, bottom = 4.dp),
-                        )
-
-                        is SkillRow.Member -> {
-                            val group = localGroups.firstOrNull { it.id == row.groupId }
-                            SkillCard(
-                                skill = row.skill,
-                                onClick = { navController.navigate(Screen.SkillDetail(row.skill.name)) },
-                                onDelete = { deleteTarget = row.skill },
-                                dimmed = group?.enabled == false,
-                                modifier = reveal,
-                            )
-                        }
-
-                        is SkillRow.UngroupedHeader -> SectionHeader(
-                            title = stringResource(R.string.skills_page_group_ungrouped),
-                            subtitle = null,
-                        )
-
-                        is SkillRow.UngroupedSkill -> SkillCard(
-                            skill = row.skill,
-                            onClick = { navController.navigate(Screen.SkillDetail(row.skill.name)) },
-                            onDelete = { deleteTarget = row.skill },
-                            modifier = reveal,
                         )
                     }
+                }
+            }
+            items(rows, key = { it.key }) { row ->
+                when (row) {
+                    is SkillLibraryRow.EmptyState -> Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 48.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Icon(
+                            imageVector = HugeIcons.Puzzle,
+                            contentDescription = null,
+                            modifier = Modifier.size(48.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Text(
+                            text = stringResource(R.string.skills_page_empty_title),
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Text(
+                            text = stringResource(R.string.skills_page_empty_hint),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+
+                    is SkillLibraryRow.Header -> SectionHeader(
+                        title = row.category,
+                        subtitle = context.getString(
+                            R.string.skills_page_category_summary,
+                            row.members.size,
+                            row.members.count { it.isBundled },
+                        ),
+                    )
+
+                    is SkillLibraryRow.Skill -> SkillCard(
+                        skill = row.skill,
+                        onClick = { navController.navigate(Screen.SkillDetail(row.skill.name)) },
+                        onDelete = { deleteTarget = row.skill },
+                    )
                 }
             }
         }
@@ -502,63 +330,6 @@ fun SkillsPage() {
         onDismiss = { deleteTarget = null },
     ) {
         Text(stringResource(R.string.skills_page_delete_message, deleteTarget?.name ?: ""))
-    }
-
-    // Group deletion — one dialog, two modes: keep skills (they fall back to Ungrouped) or
-    // uninstall them along with the group.
-    RikkaConfirmDialog(
-        show = deleteGroupTarget != null,
-        title = stringResource(R.string.skills_page_group_delete),
-        confirmText = stringResource(R.string.delete),
-        dismissText = stringResource(R.string.cancel),
-        onConfirm = {
-            val target = deleteGroupTarget
-            if (target != null) {
-                if (deleteGroupSkillsToo) vm.deleteGroupWithSkills(target.id) else vm.deleteGroup(target.id)
-            }
-            deleteGroupTarget = null
-            deleteGroupSkillsToo = false
-        },
-        onDismiss = {
-            deleteGroupTarget = null
-            deleteGroupSkillsToo = false
-        },
-    ) {
-        val target = deleteGroupTarget
-        val message = if (deleteGroupSkillsToo) {
-            stringResource(
-                R.string.skills_page_group_delete_with_skills_message,
-                target?.name ?: "",
-                target?.skillNames?.size ?: 0,
-            )
-        } else {
-            stringResource(R.string.skills_page_group_delete_message, target?.name ?: "")
-        }
-        Text(message)
-    }
-
-    groupEditor?.let { target ->
-        val editing = target as? GroupEditorTarget.Edit
-        SkillGroupEditorDialog(
-            initialName = editing?.group?.name ?: "",
-            initialSelected = editing?.group?.skillNames?.toSet() ?: emptySet(),
-            allSkills = groupableSkills,
-            onDismiss = { groupEditor = null },
-            onConfirm = { name, selected ->
-                when (target) {
-                    is GroupEditorTarget.New -> {
-                        vm.createGroup(name, selected)
-                        toaster.show(context.getString(R.string.skills_page_group_created))
-                    }
-
-                    is GroupEditorTarget.Edit -> {
-                        vm.renameGroup(target.group.id, name)
-                        vm.setGroupMembers(target.group.id, selected)
-                    }
-                }
-                groupEditor = null
-            },
-        )
     }
 
     if (showCatalog) {
@@ -699,17 +470,13 @@ private fun SkillCard(
     skill: SkillMetadata,
     onClick: () -> Unit,
     onDelete: () -> Unit,
-    /** Render faded when the owning group is disabled (its skills are suppressed). */
-    dimmed: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
 
     Card(
         onClick = onClick,
-        modifier = modifier
-            .fillMaxWidth()
-            .alpha(if (dimmed) 0.45f else 1f),
+        modifier = modifier.fillMaxWidth(),
         colors = CustomColors.cardColorsOnSurfaceContainer,
     ) {
         Row(
@@ -740,16 +507,16 @@ private fun SkillCard(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 2,
                 )
-                if (!skill.compatibility.isNullOrBlank() || !skill.license.isNullOrBlank()) {
-                    Text(
-                        text = listOfNotNull(
-                            skill.compatibility?.takeIf { it.isNotBlank() },
-                            skill.license?.takeIf { it.isNotBlank() },
-                        ).joinToString(" · "),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.tertiary,
-                    )
-                }
+                Text(
+                    text = listOfNotNull(
+                        if (skill.isBundled) "system" else null,
+                        skill.autoLoad.takeIf { it }?.let { "auto-load" },
+                        skill.compatibility?.takeIf { it.isNotBlank() },
+                        skill.license?.takeIf { it.isNotBlank() },
+                    ).joinToString(" · "),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.tertiary,
+                )
             }
             Box {
                 IconButton(onClick = { menuExpanded = true }) {
@@ -804,7 +571,7 @@ private fun AddSkillDialog(
                 label = { Text(stringResource(R.string.skills_page_skill_content_label)) },
                 placeholder = {
                     Text(
-                        "---\nname: my-skill\ndescription: \"...\"\n---\n\nSkill body goes here...",
+                        "---\nname: my-skill\ncategory: general\ndescription: \"...\"\n---\n\nSkill body goes here...",
                         fontFamily = FontFamily.Monospace,
                     )
                 },
@@ -965,324 +732,19 @@ private fun SectionHeader(title: String, subtitle: String?) {
     }
 }
 
-/**
- * A group's header row: name, member count, on/off switch, and an overflow menu with
- * edit / delete-group / delete-group-and-skills. The switch is the whole-group toggle —
- * flipping it off suppresses every member from the AI surface without touching any
- * assistant's `enabledSkills`.
- */
-@Composable
-private fun GroupHeader(
-    group: SkillGroup,
-    assistants: List<me.rerere.myagent.data.model.Assistant>,
-    onToggle: (Boolean) -> Unit,
-    onEdit: () -> Unit,
-    onOwnerChange: (String?) -> Unit,
-    onDelete: (withSkills: Boolean) -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    var menuExpanded by remember { mutableStateOf(false) }
-    var ownerDialog by remember { mutableStateOf(false) }
-    val ownerName = group.ownerAssistantId?.let { id ->
-        assistants.firstOrNull { it.id.toString() == id }?.name
-    }
-    Row(
-        modifier = modifier
-            .fillMaxWidth()
-            .padding(top = 8.dp, bottom = 2.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Column(modifier = Modifier.weight(1f)) {
-            Text(group.name, style = MaterialTheme.typography.titleSmallEmphasized)
-            Text(
-                text = buildString {
-                    append(stringResource(R.string.skills_page_group_members, group.skillNames.size))
-                    append(" · ")
-                    append(if (group.ownerAssistantId == null) "共用" else (ownerName ?: "专属"))
-                },
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-        Switch(checked = group.enabled, onCheckedChange = onToggle)
-        Box {
-            IconButton(onClick = { menuExpanded = true }) {
-                Icon(
-                    imageVector = HugeIcons.MoreVertical,
-                    contentDescription = stringResource(R.string.skills_page_more_actions),
-                )
-            }
-            DropdownMenu(
-                expanded = menuExpanded,
-                onDismissRequest = { menuExpanded = false },
-            ) {
-                DropdownMenuItem(
-                    text = { Text(stringResource(R.string.skills_page_group_edit)) },
-                    leadingIcon = {
-                        Icon(HugeIcons.Puzzle, contentDescription = null)
-                    },
-                    onClick = {
-                        menuExpanded = false
-                        onEdit()
-                    },
-                )
-                DropdownMenuItem(
-                    text = { Text("归属 / 共用") },
-                    leadingIcon = { Icon(HugeIcons.Puzzle, contentDescription = null) },
-                    onClick = {
-                        menuExpanded = false
-                        ownerDialog = true
-                    },
-                )
-                DropdownMenuItem(
-                    text = { Text(stringResource(R.string.skills_page_group_delete)) },
-                    leadingIcon = {
-                        Icon(HugeIcons.Delete01, contentDescription = null)
-                    },
-                    onClick = {
-                        menuExpanded = false
-                        onDelete(false)
-                    },
-                )
-                DropdownMenuItem(
-                    text = {
-                        Text(
-                            stringResource(R.string.skills_page_group_delete_with_skills),
-                            color = MaterialTheme.colorScheme.error,
-                        )
-                    },
-                    leadingIcon = {
-                        Icon(
-                            HugeIcons.Delete01,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.error,
-                        )
-                    },
-                    onClick = {
-                        menuExpanded = false
-                        onDelete(true)
-                    },
-                )
-            }
-        }
-    }
-
-    if (ownerDialog) {
-        AlertDialog(
-            onDismissRequest = { ownerDialog = false },
-            title = { Text("归属 / 共用") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(
-                        text = "共用组的技能对所有助手自动生效；专属组只出现在该助手的技能页。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable {
-                                onOwnerChange(null)
-                                ownerDialog = false
-                            }
-                            .padding(vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        RadioButton(
-                            selected = group.ownerAssistantId == null,
-                            onClick = {
-                                onOwnerChange(null)
-                                ownerDialog = false
-                            },
-                        )
-                        Text("共用（所有助手）", modifier = Modifier.padding(start = 8.dp))
-                    }
-                    assistants.forEach { assistant ->
-                        val id = assistant.id.toString()
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable {
-                                    onOwnerChange(id)
-                                    ownerDialog = false
-                                }
-                                .padding(vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            RadioButton(
-                                selected = group.ownerAssistantId == id,
-                                onClick = {
-                                    onOwnerChange(id)
-                                    ownerDialog = false
-                                },
-                            )
-                            Text(
-                                text = assistant.name.ifBlank { id.take(8) },
-                                modifier = Modifier.padding(start = 8.dp),
-                            )
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = { ownerDialog = false }) {
-                    Text(stringResource(R.string.cancel))
-                }
-            },
-        )
-    }
-}
-
-/**
- * Create / edit dialog for a skill group: a name field plus a checkbox list of the skills
- * that may be grouped. Core (auto_load) skills are never passed in — they cannot be grouped.
- */
-@Composable
-private fun SkillGroupEditorDialog(
-    initialName: String,
-    initialSelected: Set<String>,
-    allSkills: List<SkillMetadata>,
-    onDismiss: () -> Unit,
-    onConfirm: (name: String, selected: Set<String>) -> Unit,
-) {
-    var name by rememberSaveable { mutableStateOf(initialName) }
-    var selected by remember { mutableStateOf(initialSelected) }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = {
-            Text(
-                stringResource(
-                    if (initialName.isBlank()) R.string.skills_page_new_group
-                    else R.string.skills_page_group_edit
-                )
-            )
-        },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                OutlinedTextField(
-                    value = name,
-                    onValueChange = { name = it },
-                    label = { Text(stringResource(R.string.skills_page_group_name)) },
-                    placeholder = { Text(stringResource(R.string.skills_page_group_name_hint)) },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Text(
-                    text = stringResource(R.string.skills_page_group_select_skills),
-                    style = MaterialTheme.typography.labelMedium,
-                )
-                if (allSkills.isEmpty()) {
-                    Text(
-                        text = stringResource(R.string.skills_page_group_no_skills),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                } else {
-                    LazyColumn(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(max = 320.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        items(allSkills, key = { it.name }) { skill ->
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable {
-                                        selected = if (skill.name in selected) {
-                                            selected - skill.name
-                                        } else {
-                                            selected + skill.name
-                                        }
-                                    }
-                                    .padding(vertical = 4.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Checkbox(
-                                    checked = skill.name in selected,
-                                    onCheckedChange = { checked ->
-                                        selected = if (checked) selected + skill.name else selected - skill.name
-                                    },
-                                )
-                                Column(modifier = Modifier.padding(start = 4.dp)) {
-                                    Text(skill.name, style = MaterialTheme.typography.bodyMedium)
-                                    if (skill.description.isNotBlank()) {
-                                        Text(
-                                            text = skill.description,
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            maxLines = 1,
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            TextButton(
-                onClick = { onConfirm(name, selected) },
-                enabled = name.isNotBlank(),
-            ) {
-                Text(stringResource(R.string.skills_page_save))
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) }
-        },
-    )
-}
-
-/** Which group the editor dialog is open for: a fresh one, or an existing group being edited. */
-private sealed interface GroupEditorTarget {
-    data object New : GroupEditorTarget
-    data class Edit(val group: SkillGroup) : GroupEditorTarget
-}
-
-/**
- * One flat row per LazyColumn item: group headers and their members share a list so the
- * reorder callback can decide whether a drag stays inside its section. Core (auto_load)
- * skills are rows too (index stability) but never accept a move.
- */
-private sealed interface SkillRow {
+/** One row of the read-only, category-grouped skill library. */
+private sealed interface SkillLibraryRow {
     val key: String
 
-    data object EmptyState : SkillRow {
+    data object EmptyState : SkillLibraryRow {
         override val key: String = "empty-state"
     }
 
-    data object NewGroup : SkillRow {
-        override val key: String = "new-group"
+    data class Header(val category: String, val members: List<SkillMetadata>) : SkillLibraryRow {
+        override val key: String get() = "cat-$category"
     }
 
-    data object CoreHeader : SkillRow {
-        override val key: String = "core-header"
-    }
-
-    data class CoreSkill(val skill: SkillMetadata) : SkillRow {
-        override val key: String get() = "core-${skill.name}"
-    }
-
-    data class GroupHeader(val group: SkillGroup) : SkillRow {
-        override val key: String get() = "grp-${group.id}"
-    }
-
-    data class GroupEmpty(val group: SkillGroup) : SkillRow {
-        override val key: String get() = "grp-empty-${group.id}"
-    }
-
-    data class Member(val groupId: String, val skill: SkillMetadata) : SkillRow {
-        override val key: String get() = "m-$groupId-${skill.name}"
-    }
-
-    data object UngroupedHeader : SkillRow {
-        override val key: String = "ungrouped-header"
-    }
-
-    data class UngroupedSkill(val skill: SkillMetadata) : SkillRow {
-        override val key: String get() = "u-${skill.name}"
+    data class Skill(val skill: SkillMetadata) : SkillLibraryRow {
+        override val key: String get() = "skill-${skill.name}"
     }
 }

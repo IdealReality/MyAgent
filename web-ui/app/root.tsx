@@ -1,3 +1,5 @@
+import * as React from "react";
+
 import {
   isRouteErrorResponse,
   Links,
@@ -11,10 +13,11 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { Route } from "./+types/root";
 import { useSettingsSubscription } from "~/stores";
 import "./app.css";
-import "./i18n";
+import i18n from "./i18n";
 import { Toaster } from "./components/ui/sonner";
-import { ThemeProvider } from "./components/theme-provider";
+import { ThemeProvider, themeBootstrapScript } from "./components/theme-provider";
 import { WebAuthGate } from "./components/web-auth-gate";
+import { bootstrapLocalSession } from "./services/api";
 
 const queryClient = new QueryClient();
 
@@ -24,10 +27,12 @@ export const links: Route.LinksFunction = () => [
 
 export function Layout({ children }: { children: React.ReactNode }) {
   return (
-    <html lang="en">
+    <html lang={i18n.resolvedLanguage ?? i18n.language ?? "zh-CN"} suppressHydrationWarning>
       <head>
         <meta charSet="utf-8" />
         <meta name="viewport" content="width=device-width, initial-scale=1" />
+        {/* Runs before first paint: re-applies the persisted color mode + theme (no flash). */}
+        <script dangerouslySetInnerHTML={{ __html: themeBootstrapScript() }} />
         <Meta />
         <Links />
       </head>
@@ -41,12 +46,23 @@ export function Layout({ children }: { children: React.ReactNode }) {
 }
 
 function AppContent() {
-  useSettingsSubscription();
+  const [sessionReady, setSessionReady] = React.useState(false);
+  React.useEffect(() => {
+    let active = true;
+    bootstrapLocalSession().finally(() => {
+      if (active) setSessionReady(true);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+  useSettingsSubscription(sessionReady);
+  if (!sessionReady) return null;
   return (
     <ThemeProvider defaultTheme="system">
       <Outlet />
       <WebAuthGate />
-      <Toaster position="top-center"/>
+      <Toaster position="top-center" />
     </ThemeProvider>
   );
 }
@@ -77,13 +93,13 @@ export function HydrateFallback() {
 
 export function ErrorBoundary({ error }: Route.ErrorBoundaryProps) {
   let message = "Oops!";
-  let details = "An unexpected error occurred.";
+  let details = i18n.t("error_boundary.unexpected");
   let stack: string | undefined;
 
   if (isRouteErrorResponse(error)) {
     message = error.status === 404 ? "404" : "Error";
     details =
-      error.status === 404 ? "The requested page could not be found." : error.statusText || details;
+      error.status === 404 ? i18n.t("error_boundary.not_found") : error.statusText || details;
   } else if (import.meta.env.DEV && error && error instanceof Error) {
     details = error.message;
     stack = error.stack;
@@ -105,7 +121,7 @@ export function ErrorBoundary({ error }: Route.ErrorBoundaryProps) {
           onClick={() => (window.location.href = "/")}
           className="inline-flex items-center justify-center px-6 py-2.5 text-sm font-medium text-primary-foreground bg-primary rounded-md hover:bg-primary/90 transition-colors"
         >
-          Back to Home
+          {i18n.t("error_boundary.back_home")}
         </button>
       </div>
     </main>

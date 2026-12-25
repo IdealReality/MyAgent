@@ -7,6 +7,7 @@ import android.util.Log
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.jcraft.jsch.Channel
@@ -141,7 +142,7 @@ class SshTerminalSession internal constructor(
         internal set
 
     /** Consecutive automatic retries; reset by a successful connect or a manual action. */
-    var retryAttempt by mutableStateOf(0)
+    var retryAttempt by mutableIntStateOf(0)
         internal set
 
     /** When the next automatic attempt is due; null when none is scheduled. */

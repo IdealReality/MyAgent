@@ -3,14 +3,11 @@ import type { ComponentProps, CSSProperties, HTMLAttributes } from "react";
 
 import { Check, Copy, Download } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import {
-  bundledLanguages,
-  createHighlighter,
-  type BundledLanguage,
-  type BundledTheme,
-  type HighlighterGeneric,
-  type ThemedToken,
-} from "shiki";
+import { createHighlighterCore, type HighlighterCore } from "shiki/core";
+import { createOnigurumaEngine } from "shiki/engine/oniguruma";
+import type { ThemedToken } from "shiki";
+import catppuccinLatte from "@shikijs/themes/catppuccin-latte";
+import catppuccinMocha from "@shikijs/themes/catppuccin-mocha";
 
 import { getCodePreviewLanguage } from "~/components/workbench/code-preview-language";
 import { Button } from "~/components/ui/button";
@@ -51,6 +48,12 @@ type CodeBlockProps = HTMLAttributes<HTMLDivElement> & {
   onPreview?: () => void;
   showLineNumbers?: boolean;
   wrapLines?: boolean;
+  /**
+   * Streaming text arrives chunk by chunk; running Shiki on every intermediate fence state
+   * burns CPU for tokens that are about to be replaced. Render plain text while true and let
+   * the completed content highlight once it flips false.
+   */
+  deferHighlight?: boolean;
 };
 
 interface CodeBlockContextType {
@@ -102,31 +105,157 @@ function toDownloadFileName(language: string): string {
   return `code.${safeExtension}`;
 }
 
-const highlighterCache = new Map<
-  BundledLanguage,
-  Promise<HighlighterGeneric<BundledLanguage, BundledTheme>>
->();
-const resolvedHighlighters = new Map<
-  BundledLanguage,
-  HighlighterGeneric<BundledLanguage, BundledTheme>
->();
+/**
+ * Curated grammar set.
+ *
+ * Importing `bundledLanguages` (or `createHighlighter` from the "shiki" barrel) makes Vite
+ * emit one chunk for every ~180 bundled grammar — 12 MB of JS shipped in the APK. This is a
+ * chat client: the fences it renders come from what a model writes, so the long tail of
+ * VSCode grammars (julia 1 MB, wolfram, emacs-lisp 764 KB, solidity, terraform, …) is dead
+ * weight. Each entry below is loaded on demand; unknown/unlisted language → null → plain
+ * text, the same fallback shiki itself gives for anything it does not bundle.
+ *
+ * Deliberately NOT bundled (previously highlighted, now plain text) — 100% of the saving,
+ * keep this list honest:
+ *   - mermaid  (~1.4 MB)  fences stay readable as plain text; the web UI cannot render
+ *                         diagrams from fences anyway (streamdown controls.mermaid = false)
+ *   - julia, wolfram, emacs-lisp, matlab, solidity, terraform, … (long tail, each ≥ 250 KB)
+ * Everything a chat realistically emits — ruby, php, vue, kotlin, go, rust, c-sharp, sql,
+ * shell, powershell, html/css, json/yaml/toml, dockerfile, diff, … — is in the table below.
+ *
+ * To add one: an entry here (key = canonical shiki id, used by ```lang) plus, if the fence
+ * name differs, an alias below. Keep the grammars small — a 1 MB grammar costs every install.
+ */
+const SHIKI_LANGUAGE_LOADERS = {
+  javascript: () => import("@shikijs/langs/javascript"),
+  typescript: () => import("@shikijs/langs/typescript"),
+  jsx: () => import("@shikijs/langs/jsx"),
+  tsx: () => import("@shikijs/langs/tsx"),
+  html: () => import("@shikijs/langs/html"),
+  css: () => import("@shikijs/langs/css"),
+  scss: () => import("@shikijs/langs/scss"),
+  json: () => import("@shikijs/langs/json"),
+  yaml: () => import("@shikijs/langs/yaml"),
+  toml: () => import("@shikijs/langs/toml"),
+  xml: () => import("@shikijs/langs/xml"),
+  markdown: () => import("@shikijs/langs/markdown"),
+  python: () => import("@shikijs/langs/python"),
+  java: () => import("@shikijs/langs/java"),
+  kotlin: () => import("@shikijs/langs/kotlin"),
+  c: () => import("@shikijs/langs/c"),
+  cpp: () => import("@shikijs/langs/cpp"),
+  csharp: () => import("@shikijs/langs/csharp"),
+  go: () => import("@shikijs/langs/go"),
+  rust: () => import("@shikijs/langs/rust"),
+  swift: () => import("@shikijs/langs/swift"),
+  dart: () => import("@shikijs/langs/dart"),
+  lua: () => import("@shikijs/langs/lua"),
+  ruby: () => import("@shikijs/langs/ruby"),
+  perl: () => import("@shikijs/langs/perl"),
+  php: () => import("@shikijs/langs/php"),
+  vue: () => import("@shikijs/langs/vue"),
+  "objective-c": () => import("@shikijs/langs/objective-c"),
+  zig: () => import("@shikijs/langs/zig"),
+  scala: () => import("@shikijs/langs/scala"),
+  groovy: () => import("@shikijs/langs/groovy"),
+  haskell: () => import("@shikijs/langs/haskell"),
+  clojure: () => import("@shikijs/langs/clojure"),
+  elixir: () => import("@shikijs/langs/elixir"),
+  fsharp: () => import("@shikijs/langs/fsharp"),
+  ocaml: () => import("@shikijs/langs/ocaml"),
+  shellscript: () => import("@shikijs/langs/shellscript"),
+  powershell: () => import("@shikijs/langs/powershell"),
+  sql: () => import("@shikijs/langs/sql"),
+  graphql: () => import("@shikijs/langs/graphql"),
+  diff: () => import("@shikijs/langs/diff"),
+  dockerfile: () => import("@shikijs/langs/dockerfile"),
+  ini: () => import("@shikijs/langs/ini"),
+  makefile: () => import("@shikijs/langs/makefile"),
+  proto: () => import("@shikijs/langs/proto"),
+} as const;
+
+type SupportedLanguage = keyof typeof SHIKI_LANGUAGE_LOADERS;
+
+/** ```fence aliases → canonical id above. Compared after lowercase+trim. */
+const LANGUAGE_ALIASES: Record<string, SupportedLanguage> = {
+  js: "javascript",
+  mjs: "javascript",
+  cjs: "javascript",
+  node: "javascript",
+  ts: "typescript",
+  mts: "typescript",
+  cts: "typescript",
+  htm: "html",
+  xhtml: "html",
+  yml: "yaml",
+  md: "markdown",
+  py: "python",
+  python3: "python",
+  kt: "kotlin",
+  kts: "kotlin",
+  "c++": "cpp",
+  cxx: "cpp",
+  cc: "cpp",
+  hpp: "cpp",
+  cs: "csharp",
+  "c#": "csharp",
+  golang: "go",
+  rs: "rust",
+  objc: "objective-c",
+  objectivec: "objective-c",
+  rb: "ruby",
+  pl: "perl",
+  pm: "perl",
+  hs: "haskell",
+  clj: "clojure",
+  cljs: "clojure",
+  cljc: "clojure",
+  edn: "clojure",
+  ex: "elixir",
+  exs: "elixir",
+  fs: "fsharp",
+  "f#": "fsharp",
+  ml: "ocaml",
+  sc: "scala",
+  bash: "shellscript",
+  sh: "shellscript",
+  shell: "shellscript",
+  zsh: "shellscript",
+  ksh: "shellscript",
+  ps1: "powershell",
+  ps: "powershell",
+  pwsh: "powershell",
+  patch: "diff",
+  docker: "dockerfile",
+  cfg: "ini",
+  make: "makefile",
+  mk: "makefile",
+  protobuf: "proto",
+  gql: "graphql",
+  svg: "xml",
+};
+
+const highlighterCache = new Map<SupportedLanguage, Promise<HighlighterCore>>();
+const resolvedHighlighters = new Map<SupportedLanguage, HighlighterCore>();
+const languageLoads = new Map<SupportedLanguage, Promise<unknown>>();
+let highlighterPromise: Promise<HighlighterCore> | null = null;
 const tokensCache = new Map<string, TokenizedCode>();
 const subscribers = new Map<string, Set<(result: TokenizedCode) => void>>();
 
-function resolveShikiLanguage(language: string): BundledLanguage | null {
+function resolveShikiLanguage(language: string): SupportedLanguage | null {
   const normalized = language.trim().toLowerCase();
   if (!normalized) {
     return null;
   }
 
-  if (!Object.prototype.hasOwnProperty.call(bundledLanguages, normalized)) {
-    return null;
+  if (Object.prototype.hasOwnProperty.call(SHIKI_LANGUAGE_LOADERS, normalized)) {
+    return normalized as SupportedLanguage;
   }
 
-  return normalized as BundledLanguage;
+  return LANGUAGE_ALIASES[normalized] ?? null;
 }
 
-function getTokensCacheKey(code: string, language: BundledLanguage): string {
+function getTokensCacheKey(code: string, language: SupportedLanguage): string {
   return `${language}\u0000${code}`;
 }
 
@@ -152,20 +281,49 @@ function writeTokensToCache(cacheKey: string, tokenized: TokenizedCode): void {
   tokensCache.set(cacheKey, tokenized);
 }
 
-function getHighlighter(
-  language: BundledLanguage,
-): Promise<HighlighterGeneric<BundledLanguage, BundledTheme>> {
+function getHighlighter(language: SupportedLanguage): Promise<HighlighterCore> {
   const cached = highlighterCache.get(language);
   if (cached) {
     return cached;
   }
 
-  const highlighterPromise = createHighlighter({
-    langs: [language],
-    themes: [SHIKI_THEME_LIGHT, SHIKI_THEME_DARK],
+  // One shared core highlighter; grammars are loaded into it on first use. Two themes are
+  // registered up front because every `codeToTokens` call asks for both.
+  const promise = (async () => {
+    if (!highlighterPromise) {
+      // A failed engine/wasm init must not be cached forever: clear it so the next attempt
+      // (a later code block, a recovered network) can build a fresh highlighter.
+      highlighterPromise = createHighlighterCore({
+        themes: [catppuccinLatte, catppuccinMocha],
+        langs: [],
+        engine: createOnigurumaEngine(import("shiki/wasm")),
+      }).catch((error) => {
+        highlighterPromise = null;
+        throw error;
+      });
+    }
+    const highlighter = await highlighterPromise;
+    if (!highlighter.getLoadedLanguages().includes(language)) {
+      let load = languageLoads.get(language);
+      if (!load) {
+        // Every `@shikijs/langs/*` entry default-exports `LanguageRegistration[]`.
+        load = SHIKI_LANGUAGE_LOADERS[language]().then((module) =>
+          highlighter.loadLanguage(module.default),
+        );
+        languageLoads.set(language, load);
+      }
+      await load;
+    }
+    return highlighter;
+  })();
+
+  // A failed grammar load must not poison the cache: drop it so the next code block retries.
+  promise.catch(() => {
+    highlighterCache.delete(language);
+    languageLoads.delete(language);
   });
-  highlighterCache.set(language, highlighterPromise);
-  return highlighterPromise;
+  highlighterCache.set(language, promise);
+  return promise;
 }
 
 function createRawTokens(code: string): TokenizedCode {
@@ -209,7 +367,7 @@ function isUnderline(fontStyle: number | undefined): boolean {
 
 export function highlightCode(
   code: string,
-  language: BundledLanguage,
+  language: SupportedLanguage,
   callback?: (result: TokenizedCode) => void,
 ): TokenizedCode | null {
   const tokensCacheKey = getTokensCacheKey(code, language);
@@ -274,7 +432,7 @@ export function highlightCode(
         subscribers.delete(tokensCacheKey);
       }
     })
-    .catch((e) => {
+    .catch(() => {
       const fallback = createRawTokens(code);
       writeTokensToCache(tokensCacheKey, fallback);
       const subs = subscribers.get(tokensCacheKey);
@@ -362,7 +520,11 @@ const CodeBlockBody = React.memo(
 
     return (
       <pre
-        className={cn("m-0 p-3 text-sm", wrapLines ? "whitespace-pre-wrap" : "whitespace-pre", className)}
+        className={cn(
+          "m-0 p-3 text-sm",
+          wrapLines ? "whitespace-pre-wrap" : "whitespace-pre",
+          className,
+        )}
         style={preStyle}
       >
         <code
@@ -427,14 +589,17 @@ export function CodeBlockContent({
   language,
   showLineNumbers = false,
   wrapLines = false,
+  deferHighlight = false,
 }: {
   code: string;
-  language: BundledLanguage | null;
+  language: SupportedLanguage | null;
   showLineNumbers?: boolean;
   wrapLines?: boolean;
+  deferHighlight?: boolean;
 }) {
   const rawTokens = React.useMemo(() => createRawTokens(code), [code]);
-  const shouldHighlight = Boolean(language) && code.length <= MAX_SHIKI_CODE_LENGTH;
+  const shouldHighlight =
+    Boolean(language) && code.length <= MAX_SHIKI_CODE_LENGTH && !deferHighlight;
 
   const [tokenized, setTokenized] = React.useState<TokenizedCode>(() => {
     if (!shouldHighlight || !language) {
@@ -475,7 +640,12 @@ export function CodeBlockContent({
   }, [code, language, rawTokens, shouldHighlight]);
 
   return (
-    <div className={cn("code-block-content relative", wrapLines ? "overflow-y-auto overflow-x-hidden" : "overflow-auto")}>
+    <div
+      className={cn(
+        "code-block-content relative",
+        wrapLines ? "overflow-y-auto overflow-x-hidden" : "overflow-auto",
+      )}
+    >
       <CodeBlockBody
         className="dark:!bg-[var(--shiki-dark-bg)] dark:!text-[var(--shiki-dark)]"
         showLineNumbers={showLineNumbers}
@@ -687,6 +857,7 @@ export function CodeBlock({
   onPreview,
   showLineNumbers = false,
   wrapLines = false,
+  deferHighlight = false,
   ...props
 }: CodeBlockProps) {
   const displayLanguage = language || "text";
@@ -711,7 +882,13 @@ export function CodeBlock({
             <CodeBlockCopyButton />
           </CodeBlockActions>
         </CodeBlockHeader>
-        <CodeBlockContent code={code} language={shikiLanguage} showLineNumbers={showLineNumbers} wrapLines={wrapLines} />
+        <CodeBlockContent
+          code={code}
+          language={shikiLanguage}
+          showLineNumbers={showLineNumbers}
+          wrapLines={wrapLines}
+          deferHighlight={deferHighlight}
+        />
       </CodeBlockContainer>
     </CodeBlockContext.Provider>
   );

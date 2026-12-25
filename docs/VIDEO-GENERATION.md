@@ -1,6 +1,6 @@
 # Video generation
 
-How a `generate_video` call becomes a clip, what each of the five wired vendors honours, and what
+How a `generate_video` call becomes a clip, what each wired vendor honours, and what
 is deliberately still missing.
 
 ## The layers
@@ -10,9 +10,10 @@ LLM tool call / video page
   ↓
 app tool layer        picks the model, downloads + persists the clip, builds the {ok|error} envelope
   ↓  Provider.generateVideo(providerSetting, params)
-provider layer (ai)   OpenAIProvider — the base URL's *host* picks the vendor family
-  ↓  native async task API
-vendor                submit → poll → (expiring) download URL
+provider layer (ai)   OpenAIProvider — five vendor hosts use their native task API,
+                      every other host uses the OpenAI `/videos` surface
+  ↓  native async task API  |  POST /videos → GET /videos/{id} → /content
+vendor / gateway      submit → poll → (expiring) download URL
 ```
 
 - **The vendor layer only speaks protocol.** It builds the submit body, polls the task and hands
@@ -30,8 +31,15 @@ vendor                submit → poll → (expiring) download URL
   `durationSeconds`, `numOfVideos`, `sourceImages` (first frame only) and the
   `customHeaders` / `customBody` escape hatches. A count > 1 is N **sequential** jobs — no wired
   vendor takes an `n` for video — each of which can take minutes.
+- **One base URL can serve chat, images and video.** An aggregating gateway's `/models` lists
+  media models next to chat ones with no type field, so `GatewayMediaProtocol.kt` infers
+  IMAGE / VIDEO from the id and sets both `type` and `outputModalities` — that is what makes
+  them appear in the image/video pickers (and re-tags entries stored before this existed, only
+  upward from CHAT). Image generation likewise falls back once to
+  `chat/completions` with `modalities:["image","text"]` when `/images/generations` answers
+  404/405, and remembers that conclusion per provider + endpoint + model.
 
-## The five wired families
+## The five wired families (plus the generic gateway path)
 
 | Family | Host | Submit | Poll | Success | Terminal words |
 |---|---|---|---|---|---|
@@ -40,6 +48,7 @@ vendor                submit → poll → (expiring) download URL
 | **MiniMax** Hailuo (海螺) — two dialects | `api.minimaxi.com`, `*.minimax.chat`, `*.minimax.cn`, `*.minimax.io` | classic `POST /v1/video_generation`; H3 `POST /v2/video_generation` (`content[]`) | classic `GET /v1/query/video_generation?task_id=` then `GET /v1/files/retrieve?file_id=`; H3 `GET /v2/query/video_generation/{id}` | classic `Success` → `file_id` → `download_url`; H3 `succeeded` → `task.content.url` | `Fail` / `failed`, `cancelled` |
 | **Zhipu** CogVideoX / 清影 | `open.bigmodel.cn`, `api.z.ai` | `POST /api/paas/v4/videos/generations` | `GET /api/paas/v4/async-result/{id}` | `SUCCESS` → `video_result[0].url` | `FAIL` |
 | **SiliconFlow** 硅基流动 | `api.siliconflow.cn`, `api.siliconflow.com` | `POST /v1/video/submit` | **`POST`** `/v1/video/status` with `{requestId}` | `Succeed` → `results.videos[0].url` | `Failed` |
+| **Any other host** (self-hosted gateway, new-api / agent2api, OpenAI Sora) | everything else | `POST /videos` with `{model,prompt,duration,size[,image]}`; retried as `{seconds,size}` when the host rejects unknown fields | `GET /videos/{id}` | `completed` → `GET /videos/{id}/content` (bytes); a gateway that inlines a `url` in the task body is downloaded from there | `failed`, `cancelled`, `expired` |
 
 ### Per-vendor quirks worth remembering
 

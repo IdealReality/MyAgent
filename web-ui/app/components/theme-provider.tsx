@@ -2,10 +2,18 @@ import { createContext, useContext, useEffect, useState } from "react";
 
 export type ThemeMode = "dark" | "light" | "system";
 export type Theme = ThemeMode;
-export type ColorTheme = "default" | "claude" | "t3-chat" | "mono" | "bubblegum" | "custom";
+export type ColorTheme =
+  | "default"
+  | "aero"
+  | "claude"
+  | "t3-chat"
+  | "mono"
+  | "bubblegum"
+  | "custom";
 
 export const COLOR_THEMES: ColorTheme[] = [
   "default",
+  "aero",
   "claude",
   "t3-chat",
   "mono",
@@ -13,15 +21,40 @@ export const COLOR_THEMES: ColorTheme[] = [
   "custom",
 ];
 
-const COLOR_THEME_STORAGE_SUFFIX = "-color";
-const CUSTOM_THEME_LIGHT_STORAGE_SUFFIX = "-custom-light";
-const CUSTOM_THEME_DARK_STORAGE_SUFFIX = "-custom-dark";
+export const THEME_STORAGE_KEY = "vite-ui-theme";
+export const COLOR_THEME_STORAGE_SUFFIX = "-color";
+export const CUSTOM_THEME_LIGHT_STORAGE_SUFFIX = "-custom-light";
+export const CUSTOM_THEME_DARK_STORAGE_SUFFIX = "-custom-dark";
+
+/**
+ * Applies the persisted color mode/theme before hydration so the first paint already
+ * uses the user's choice (no light->dark / default->aero flash). Must stay in sync with
+ * ThemeProvider's storage keys; `root.tsx` renders it inline in <head>.
+ */
+export function themeBootstrapScript(storageKey: string = THEME_STORAGE_KEY): string {
+  return [
+    "(function(){try{",
+    "var r=document.documentElement;",
+    `var m=localStorage.getItem(${JSON.stringify(storageKey)})||"system";`,
+    'var d=m==="dark"||(m!=="light"&&window.matchMedia("(prefers-color-scheme: dark)").matches);',
+    'r.classList.remove("light","dark");r.classList.add(d?"dark":"light");',
+    `var c=localStorage.getItem(${JSON.stringify(storageKey + COLOR_THEME_STORAGE_SUFFIX)});`,
+    "if(c){r.dataset.theme=c;}",
+    "}catch(e){}})();",
+  ].join("");
+}
+
 const CUSTOM_THEME_STYLE_ID = "rikkahub-custom-theme";
 
 type ThemeProviderProps = {
   children: React.ReactNode;
   defaultTheme?: ThemeMode;
   defaultColorTheme?: ColorTheme;
+  /**
+   * Overriding this makes the pre-hydration restore in `root.tsx` stale: it calls
+   * `themeBootstrapScript()` with no argument, which reads `THEME_STORAGE_KEY`.
+   * Pass the same key there too if you ever customize it.
+   */
   storageKey?: string;
 };
 
@@ -112,7 +145,7 @@ export function ThemeProvider({
   children,
   defaultTheme = "system",
   defaultColorTheme = "default",
-  storageKey = "vite-ui-theme",
+  storageKey = THEME_STORAGE_KEY,
   ...props
 }: ThemeProviderProps) {
   const colorThemeStorageKey = `${storageKey}${COLOR_THEME_STORAGE_SUFFIX}`;

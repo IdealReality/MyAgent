@@ -51,6 +51,25 @@ interface AgentRunDao {
     @Query("SELECT * FROM agent_runs ORDER BY updated_at_ms DESC LIMIT :limit")
     suspend fun getRecent(limit: Int): List<AgentRun>
 
+    /**
+     * Rows still carrying an undelivered recovery note, newest first.
+     *
+     * Recovery notes used to be found by scanning the newest 200 rows, so a note on a row
+     * pushed past that window never reached its conversation again — the table keeps 1000
+     * rows, and a busy install passes 200 easily. This filters in SQL instead: the JSON key
+     * only exists while a note is pending (it is removed when taken), so the LIKE is both
+     * selective and self-cleaning.
+     */
+    @Query(
+        "SELECT * FROM agent_runs WHERE metadata_json LIKE '%recovery_pending%' " +
+            "ORDER BY updated_at_ms DESC LIMIT :limit"
+    )
+    suspend fun findPendingRecovery(limit: Int): List<AgentRun>
+
+    /** Rows in one status, newest first — used to close `awaiting_answer` rows. */
+    @Query("SELECT * FROM agent_runs WHERE status = :status ORDER BY updated_at_ms DESC LIMIT :limit")
+    suspend fun findByStatus(status: String, limit: Int): List<AgentRun>
+
     @Query(
         "SELECT * FROM agent_runs WHERE kind = :kind AND domain_id = :domainId " +
             "ORDER BY updated_at_ms DESC LIMIT :limit"

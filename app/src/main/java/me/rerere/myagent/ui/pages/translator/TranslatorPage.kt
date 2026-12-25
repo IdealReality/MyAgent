@@ -44,6 +44,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.ClipEntry
@@ -248,7 +249,7 @@ private fun LanguageSelector(
             Locale.forLanguageTag("ar") -> stringResource(R.string.language_arabic)
             Locale.forLanguageTag("fa") -> stringResource(R.string.language_persian)
             Locale.forLanguageTag("ur") -> stringResource(R.string.language_urdu)
-            else -> locale.getDisplayLanguage(Locale.getDefault())
+            else -> locale.getDisplayLanguage(LocalConfiguration.current.locales[0])
         }
     }
 
